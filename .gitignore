@@ -1,0 +1,7 @@
+/target/
+/release/
+/.qa/
+*.db
+*.db-*
+*.sqlite*
+*.log

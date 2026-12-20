@@ -1,0 +1,244 @@
+import { ListView, ComboBox, LineEdit } from "std-widgets.slint";
+
+export struct Entry {
+    key: string, name: string, address: string, code: int, via: string, down: string, up: string,
+    stamp: string, meta: string, track: string, icon: image, has-icon: bool,
+}
+export struct Rank {
+    name:string, icon-text:string, a:string, b:string, c:string, alt:string, x:float, y:float, z:float,
+    other:float, icon:image, has-icon:bool
+}
+export struct Stat { title:string, amount:string, unit:string, code:int, fraction:float }
+export struct PlanInfo {
+    key:string, name:string, url:string, active:bool, usage:string, left:string,
+    expires:string, checked:string, progress:string, message:string, fraction:float,
+    busy:bool, enabled:bool, expired:bool,
+}
+export global Theme {
+    out property <color> ink:#1f2226;
+    out property <color> gray:#73777d;
+    out property <color> red:#c33520;
+    out property <color> line:#e6e6e5;
+    public pure function tint(code:int)->color {
+        return code == 1 ? #2862c7 : code == 2 ? #08795c : code == 3 ? #986018 : #757a83;
+    }
+    public pure function caption(code:int)->string {
+        return code == 1 ? "代理" : code == 2 ? "Clash 直连" : code == 3 ? "未经过 Clash" : "待确认";
+    }
+}
+export component T inherits Text {
+    font-size:14px;
+    color: Theme.ink;
+    vertical-alignment:center;
+    overflow:elide;
+}
+export component Muted inherits T {
+    font-size:13px;
+    color:Theme.gray;
+}
+export component Head inherits T {font-size:18px;font-weight:700;}
+export component Glyph inherits Text {
+    font-family:"Segoe MDL2 Assets";
+    horizontal-alignment:center;
+    vertical-alignment:center;
+    font-size:17px;
+    color:Theme.ink;
+    width:20px;
+}
+export component Rule inherits Rectangle {
+    height:1px; background:Theme.line;
+}
+export component VRule inherits Rectangle {
+    width:1px; background:Theme.line;
+}
+export component Act inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary:false;
+    in property <bool> chosen:false;
+    in property <bool> plain:false;
+    in property <bool> enabled:true;
+    in property <bool> subtle:false;
+    callback clicked();
+    min-height:33px;
+    width:inner.preferred-width + (root.plain ? 14px : 26px);
+    Rectangle {
+    height:33px;
+    border-radius:5px;
+    border-width:root.chosen || root.plain || root.subtle ? 0px : 1px;
+    border-color:root.primary ? Theme.red : #dddfdf;
+    background: root.primary ? (area.has-hover ? #aa2b19 : Theme.red) :
+        root.chosen ? #f9e8e4 : area.has-hover && root.enabled ? #f2f2f2 : #ffffff00;
+    opacity:root.enabled ? 1.0 : 0.53;
+    inner := T {text:root.label;horizontal-alignment:center;
+        color:root.primary ? white : root.chosen || root.plain ? Theme.red : Theme.ink;
+        font-weight:root.chosen ? 600 : 400;
+    }
+    }
+    area := TouchArea {enabled:root.enabled; mouse-cursor:pointer;clicked=>{root.clicked();}}
+    accessible-role:button;
+    accessible-label:root.label;
+    accessible-action-default=>{if root.enabled {root.clicked();}}
+}
+export component Choice inherits Rectangle {
+    in-out property <int> current-index;
+    in property <[string]> model;
+    callback selected(string);
+    min-height:34px;
+    ComboBox {height:34px; width:100%; current-index<=>root.current-index;model:root.model;selected(v)=>{root.selected(v);}}
+}
+export component Search inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder-text;
+    callback edited(string);
+    min-height:34px;
+    LineEdit {height:34px; width:100%;text<=>root.text;placeholder-text:root.placeholder-text;edited(v)=>{root.edited(v);}}
+}
+export component Nav inherits Rectangle {
+    in property <string> title;
+    in property <string> symbol;
+    in property <bool> chosen;
+    callback clicked();
+    height:42px;
+    border-radius:6px;
+    background:root.chosen ? #f8e6e2 : area.has-hover ? #ededeb : transparent;
+    HorizontalLayout {
+        padding-left:13px;spacing:11px;
+        Glyph { text:root.symbol; color:root.chosen ? Theme.red : Theme.ink; font-size:18px;}
+        T { text:root.title; color:root.chosen ? Theme.red : Theme.ink; font-size:15px; font-weight:root.chosen ? 650 : 450; }
+    }
+    area := TouchArea {mouse-cursor:pointer; clicked=>{root.clicked();}}
+    accessible-role:button;accessible-label:root.title;accessible-action-default=>{root.clicked();}
+}
+export component Dot inherits Rectangle {
+    in property <color> tone;
+    width:9px;border-radius:5px; Rectangle {width:9px;height:9px;border-radius:root.border-radius;background:root.tone;}
+}
+export component Summary inherits Rectangle {
+    in property <[Stat]> amounts;
+    in property <bool> bar:true;
+    height:root.bar ? 77px : 57px;
+    HorizontalLayout {
+        height:50px;
+        for s in root.amounts: HorizontalLayout {
+            spacing:8px;
+            alignment:start;
+            Dot {tone:Theme.tint(s.code);border-radius:2px;}
+            T {text:s.title;color:#494e55;}
+            T {text:s.amount; font-size:21px;font-weight:650;}
+            Muted {text:s.unit;color:#303438;}
+        }
+    }
+    if root.bar : Rectangle {
+        y:54px;height:8px;border-radius:3px;clip:true;background:#efefed;
+        HorizontalLayout {
+            for s in root.amounts : Rectangle { width:parent.width*s.fraction; background:Theme.tint(s.code); }
+            Rectangle {horizontal-stretch:1;}
+        }
+    }
+}
+export component Plot inherits Rectangle {
+    in property <image> plot;
+    in property <[string]> y-labels;
+    in property <[string]> x-labels;
+    in property <[string]> hints;
+    min-height:98px;
+    property <length> pad:74px;
+    for label[i] in root.y-labels: Muted {
+        x:0px; width:root.pad - 8px; height:18px;
+        y:i*(root.height - 40px)/max(1,root.y-labels.length - 1) + 1px;
+        text:label;font-size:12px; horizontal-alignment:right;
+    }
+    chart := Rectangle {
+        x:root.pad; y:10px; width:parent.width - self.x - 20px; height:parent.height - 40px;
+        for l[i] in root.y-labels: Rectangle {
+            y:i*parent.height/max(1,root.y-labels.length - 1);
+            height:1px;background:#e9ebed;
+        }
+        Image { source:root.plot; width:100%;height:100%; image-fit:fill; }
+        for v[i] in root.x-labels : Muted {
+            width:58px; height:22px; y:parent.height + 5px; horizontal-alignment:center;
+            x: parent.width * i / max(1,root.x-labels.length - 1) - 29px;
+            text:v; font-size:12px;
+        }
+        hover := TouchArea {mouse-cursor:crosshair;}
+        if hover.has-hover && root.hints.length > 0 : Rectangle {
+            width:1px; background:#b4b8bf; x:hover.mouse-x;
+        }
+        if hover.has-hover && root.hints.length > 0 : Rectangle {
+            x:min(max(0px,hover.mouse-x + (hover.mouse-x > parent.width - self.width - 10px ? -self.width - 9px : 9px)),parent.width - self.width);
+            y:0px; width:178px;height:min(parent.height + 5px,info.preferred-height + 16px);
+            background:#fffffffa;border-radius:5px;border-color:#dadde1;border-width:1px;
+            info := T { x:11px; width:parent.width - 20px;
+                text:root.hints[max(0,min(root.hints.length - 1,round((root.hints.length - 1)*hover.mouse-x / hover.width)))];
+                font-size:12px;
+            }
+        }
+    }
+}
+export component NameCell inherits Rectangle {
+    in property <string> label;
+    in property <image> icon;
+    in property <bool> has-icon;
+    in property <string> fallback:"\u{e71d}";
+    HorizontalLayout {
+        spacing:8px;
+        if root.has-icon: Rectangle {width:20px; Image {source:root.icon;width:20px;height:20px;image-fit:contain;} }
+        if !root.has-icon: Glyph {text:root.fallback;color:#747f90;font-size:16px;}
+        T {text:root.label; horizontal-stretch:1; min-width:0px;}
+    }
+}
+export component Way inherits Rectangle {
+    in property <int> code;
+    HorizontalLayout {spacing:4px;
+        Glyph {text:root.code==1 ? "\u{e968}" : root.code==2 ? "\u{e72a}" : root.code==3 ? "\u{e774}" : "\u{e712}";color:Theme.tint(root.code);font-size:14px;}
+        T {text:Theme.caption(root.code);font-size:13px;color:Theme.tint(root.code);font-weight:600;}
+    }
+}
+export component FlowTable inherits Rectangle {
+    in property <[Entry]> entries;
+    in property <string> selected;
+    in property <string> empty:"这段时间还没有记录";
+    in property <bool> live:false;
+    callback choose(string);
+    property <length> w: self.width - 17px;
+    VerticalLayout {
+        Rectangle {
+            height:36px;
+            HorizontalLayout {
+                width:root.w; padding-left:8px;padding-right:4px; spacing:6px;
+                Muted {text:"应用";width:root.w*0.175;}
+                Muted {text:"目标地址";horizontal-stretch:1;}
+                Muted {text:"走向";width:113px;}
+                Muted {text:"实际出口";width:root.w*0.145;}
+                Muted {text:root.live ? "下载速度" : "下载";width:root.w*0.115;horizontal-alignment:right;}
+                Muted {text:root.live ? "上传速度" : "上传";width:root.w*0.115;horizontal-alignment:right;}
+                if !root.live: Muted {text:"最后活动";width:92px;horizontal-alignment:right;}
+            }
+        }
+        Rule {}
+        body := Rectangle {
+            vertical-stretch:1;
+            if root.entries.length==0 : Muted {text:root.empty; horizontal-alignment:center;}
+            ListView {
+                for row in root.entries: Rectangle {
+                    width:body.width - 15px;
+                    height:42px;
+                    background:root.selected==row.key ? (row.code==2 ? #e7f5ed : row.code==3 ? #fdf3df : #eef3fc) : tap.has-hover ? #f7f8fa : transparent;
+                    HorizontalLayout {
+                        width:root.w;padding-left:8px;padding-right:4px;spacing:6px;
+                        NameCell {label:row.name;has-icon:row.has-icon;icon:row.icon;width:root.w*0.175;}
+                        T {text:row.address;horizontal-stretch:1;min-width:0px;}
+                        Way {code:row.code;width:113px;}
+                        T {text:row.via;width:root.w*0.145;}
+                        T {text:row.down;width:root.w*0.115;horizontal-alignment:right;}
+                        T {text:row.up;width:root.w*0.115;horizontal-alignment:right;}
+                        if !root.live: Muted {text:row.stamp;width:92px;horizontal-alignment:right;}
+                    }
+                    Rule {y:parent.height - 1px;background:#eeeeed;}
+                    if row.key==root.selected: Rectangle {x:0px;width:3px;background:Theme.tint(row.code);}
+                    tap := TouchArea {mouse-cursor:pointer;clicked=>{root.choose(row.key);}}
+                }
+            }
+        }
+    }
+}
