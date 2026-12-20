@@ -10,10 +10,10 @@ use tiny_skia::{
 };
 
 const ROUTES: [[u8; 3]; 4] = [
-    [41, 99, 198],
-    [17, 138, 100],
-    [192, 124, 37],
-    [125, 128, 139],
+    [84, 183, 255],
+    [73, 230, 173],
+    [255, 179, 93],
+    [176, 158, 230],
 ];
 pub fn selected(totals: Totals, code: i32) -> Bytes {
     if (1..=4).contains(&code) {
@@ -51,7 +51,7 @@ fn curve(pix: &mut Pixmap, data: &[f32], top: f32, rgb: [u8; 3]) {
         Point::from_xy(0., 0.),
         Point::from_xy(0., h),
         vec![
-            GradientStop::new(0., Color::from_rgba8(r, g, b, 43)),
+            GradientStop::new(0., Color::from_rgba8(r, g, b, 70)),
             GradientStop::new(1., Color::from_rgba8(r, g, b, 3)),
         ],
         SpreadMode::Pad,
@@ -61,14 +61,25 @@ fn curve(pix: &mut Pixmap, data: &[f32], top: f32, rgb: [u8; 3]) {
     if let Some(p) = fill.finish() {
         pix.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
     }
-    paint.set_color_rgba8(r, g, b, 255);
     let stroke = Stroke {
-        width: 3.2,
+        width: 3.6,
         line_join: LineJoin::Round,
         ..Default::default()
     };
     if let Some(p) = path.finish() {
-        pix.stroke_path(&p, &paint, &stroke, Transform::identity(), None);
+        for (width, alpha) in [(12., 15), (7., 28), (stroke.width, 255)] {
+            paint.set_color_rgba8(r, g, b, alpha);
+            pix.stroke_path(
+                &p,
+                &paint,
+                &Stroke {
+                    width,
+                    ..stroke.clone()
+                },
+                Transform::identity(),
+                None,
+            );
+        }
     }
 }
 fn labels(input: Vec<String>) -> ModelRc<SharedString> {
@@ -131,9 +142,9 @@ pub fn render(ui: &Desktop, state: &State) {
         let c = if !real {
             ROUTES[i]
         } else if i == 0 {
-            [13, 119, 116]
+            [84, 226, 228]
         } else {
-            [205, 60, 37]
+            [255, 128, 109]
         };
         curve(&mut pix, values, top, c);
     }

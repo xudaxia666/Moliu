@@ -1,5 +1,5 @@
 use crate::{
-    Desktop, Entry, PlanInfo, Rank, Stat, chart,
+    Column, Desktop, Entry, Period, PlanInfo, Rank, SortKey, Stat, chart,
     data::{Query, Settings},
     engine::{Command, State, Worker},
     model::*,
@@ -7,12 +7,12 @@ use crate::{
 };
 use anyhow::{Result, anyhow, ensure};
 use slint::{
-    CloseRequestResponse, ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer,
+    CloseRequestResponse, ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer,
     SharedString, Timer, TimerMode, VecModel,
 };
 use std::{
     cell::{Cell, RefCell},
-    cmp::Reverse,
+    cmp::Ordering,
     collections::HashMap,
     rc::Rc,
     sync::{Arc, mpsc},
@@ -29,6 +29,21 @@ fn asset(raw: &[u8]) -> Image {
         data.width(),
         data.height(),
     ))
+}
+// 侧栏按实际屏幕像素预缩放，避免软件渲染器在高倍率缩小时直接抽样导致白色河流锯齿。
+fn sync_brand(ui: &Desktop, rendered: &Cell<u32>) {
+    let side = (42. * ui.window().scale_factor()).round().max(1.) as u32;
+    if rendered.replace(side) == side {
+        return;
+    }
+    let source =
+        image::load_from_memory(include_bytes!(concat!(env!("OUT_DIR"), "/moliu.png"))).unwrap();
+    let data = source
+        .resize_exact(side, side, image::imageops::FilterType::Lanczos3)
+        .to_rgba8();
+    ui.set_brand(Image::from_rgba8(
+        SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(data.as_raw(), side, side),
+    ));
 }
 fn stat(title: &str, n: String, code: i32, fraction: f32) -> Stat {
     let (a, b) = n.split_once(' ').unwrap_or((&n, ""));
@@ -70,6 +85,7 @@ fn plan(c: &crate::subscription::Card) -> PlanInfo {
         progress: c.progress.clone().into(),
         message: c.note.clone().into(),
         fraction: c.fraction,
+        remaining_ratio: c.remaining_ratio.unwrap_or(-1.),
         busy: c.busy,
         enabled: c.can_check,
         expired: c.expired,
@@ -89,13 +105,105 @@ fn query(ui: &Desktop) -> Query {
         }
         if page == 2 {
             q.term = ui.get_term().to_string();
+            q.list_term = ui.get_list_term().to_string();
             q.filter = ui.get_route();
-            q.sort = ui.get_order();
+            q.sort = ui.get_detail_sort();
             q.offset = ui.get_page_num();
         }
     }
     q
 }
+impl SortKey {
+    fn direction(&self, order: Ordering) -> Ordering {
+        if self.ascending {
+            order
+        } else {
+            order.reverse()
+        }
+    }
+    fn compare_flow(&self, a: &Flow, b: &Flow) -> Ordering {
+        self.direction(match self.column {
+            Column::Download => a.bytes.down.cmp(&b.bytes.down),
+            Column::Upload => a.bytes.up.cmp(&b.bytes.up),
+            Column::Name => a.app.to_lowercase().cmp(&b.app.to_lowercase()),
+            Column::Address => a.host.to_lowercase().cmp(&b.host.to_lowercase()),
+            Column::Route => (a.route as i32).cmp(&(b.route as i32)),
+            Column::Node => a.node.to_lowercase().cmp(&b.node.to_lowercase()),
+            _ => a.bytes.total().cmp(&b.bytes.total()),
+        })
+        .then_with(|| (&a.host, &a.id).cmp(&(&b.host, &b.id)))
+    }
+    fn amount(&self, row: &Totals) -> u64 {
+        match self.column {
+            Column::Proxy => row[0].total(),
+            Column::Direct => row[1].total(),
+            Column::Outside => row[2].total(),
+            Column::Unknown => row[3].total(),
+            _ => chart::selected(*row, 0).total(),
+        }
+    }
+}
+fn history_rows(report: &crate::data::Report, sort: SortKey, system: bool) -> ModelRc<Period> {
+    // 时间轴始终按采样顺序绘制。表格只对索引排序，跨年也按实际时序比较。
+    let mut indices = (0..report.points.len()).collect::<Vec<_>>();
+    indices.sort_by(|&a, &b| {
+        let order = if sort.column == Column::Time {
+            a.cmp(&b)
+        } else {
+            sort.amount(&report.points[a])
+                .cmp(&sort.amount(&report.points[b]))
+        };
+        sort.direction(order).then_with(|| b.cmp(&a))
+    });
+    let counts = |v: &Totals| {
+        [
+            v[0].total(),
+            v[1].total(),
+            v[2].total(),
+            v[3].total(),
+            chart::selected(*v, 0).total(),
+        ]
+    };
+    let mut peaks = [0u64; 5];
+    for v in &report.points {
+        for (peak, n) in peaks.iter_mut().zip(counts(v)) {
+            *peak = (*peak).max(n);
+        }
+    }
+    model(indices.into_iter().map(|i| {
+        Period {
+            label: report.labels[i].clone().into(),
+            values: model(
+                counts(&report.points[i])
+                    .into_iter()
+                    .enumerate()
+                    .map(|(j, n)| Stat {
+                        amount: if j == 2 && n == 0 && !system {
+                            "—".into()
+                        } else {
+                            bytes(n).into()
+                        },
+                        fraction: n as f32 / peaks[j].max(1) as f32,
+                        code: if j == 4 { 0 } else { j as i32 + 1 },
+                        ..Default::default()
+                    }),
+            ),
+        }
+    }))
+}
+
+fn keep_position(entries: &mut Vec<Entry>, index: usize, mut watched: Entry) {
+    // 同名应用允许多条连接，只固定所选的连接身份。断流时不沿用旧速率。
+    let entry = if let Some(pos) = entries.iter().position(|f| f.key == watched.key) {
+        entries.remove(pos)
+    } else {
+        watched.down = "暂无活动".into();
+        watched.up = "—".into();
+        watched
+    };
+    entries.insert(index.min(entries.len()), entry);
+}
+
 #[derive(Default)]
 struct View {
     icons: HashMap<String, Option<Image>>,
@@ -103,6 +211,7 @@ struct View {
     requested: Query,
     version: u64,
     prev_detail: Option<Flow>,
+    live_rows: Rc<VecModel<Entry>>,
 }
 impl View {
     fn icon(&mut self, path: &str) -> Option<Image> {
@@ -155,10 +264,19 @@ impl View {
             e.0[f.route.index()] += f.bytes;
         }
         let mut groups = sums.into_iter().collect::<Vec<_>>();
-        groups.sort_by_key(|(key, (a, _))| (Reverse(chart::selected(*a, 0).total()), *key));
+        let sort = ui.get_rank_sort();
+        groups.sort_by(|(a, (x, _)), (b, (y, _))| {
+            let cmp = if sort.column == Column::Name {
+                a.to_lowercase().cmp(&b.to_lowercase())
+            } else {
+                sort.amount(x).cmp(&sort.amount(y))
+            };
+            sort.direction(cmp).then_with(|| a.cmp(b))
+        });
         let max = groups
-            .first()
+            .iter()
             .map(|(_, v)| chart::selected(v.0, 0).total())
+            .max()
             .unwrap_or(0)
             .max(1) as f32;
         let selected = ui.get_selected();
@@ -187,7 +305,6 @@ impl View {
                 other,
                 has_icon: icon.is_some(),
                 icon: icon.unwrap_or_default(),
-                ..Default::default()
             }
         })));
         let mut items = HashMap::<(&str, Route, &str), Bytes>::new();
@@ -201,7 +318,18 @@ impl View {
             *items.entry((key, f.route, &f.node)).or_default() += f.bytes;
         }
         let mut items = items.into_iter().collect::<Vec<_>>();
-        items.sort_by_key(|((k, _, _), b)| (Reverse(b.total()), *k));
+        let order = ui.get_breakdown_sort();
+        items.sort_by(|((a, ar, an), av), ((b, br, bn), bv)| {
+            let cmp = match order.column {
+                Column::Address => a.to_lowercase().cmp(&b.to_lowercase()),
+                Column::Node => an.to_lowercase().cmp(&bn.to_lowercase()),
+                Column::Route => (*ar as i32).cmp(&(*br as i32)),
+                _ => av.total().cmp(&bv.total()),
+            };
+            order
+                .direction(cmp)
+                .then_with(|| (a, an, *ar as i32).cmp(&(b, bn, *br as i32)))
+        });
         ui.set_breakdown(model(items.into_iter().map(|((k, r, node), b)| Entry {
             address: k.into(),
             code: r as i32,
@@ -235,14 +363,8 @@ impl View {
                 .plans
                 .iter()
                 .find(|p| p.active)
-                .map(|p| {
-                    format!(
-                        "{}     剩余 {}（本机估算）     到期 {}",
-                        p.name, p.remains, p.expiration
-                    )
-                })
-                .unwrap_or_default()
-                .into(),
+                .map(plan)
+                .unwrap_or_default(),
         );
         let page = ui.get_page();
         if page == 4 {
@@ -296,8 +418,28 @@ impl View {
                     0.,
                 ),
             ]));
-            live.sort_by_key(|f| (Reverse(f.bytes.total()), &f.host));
-            ui.set_entries(model(live.into_iter().map(|f| self.row(f, true))));
+            let sort = ui.get_live_sort();
+            live.sort_by(|a, b| sort.compare_flow(a, b));
+            let mut entries = live
+                .into_iter()
+                .map(|f| self.row(f, true))
+                .collect::<Vec<_>>();
+            if let Ok(i) = usize::try_from(ui.get_watched_index()) {
+                keep_position(&mut entries, i, ui.get_watched_row());
+            }
+            // 增量更新模型，刷新速度时保留列表滚动位置和悬停状态。
+            let rows = &self.live_rows;
+            while rows.row_count() > entries.len() {
+                rows.remove(rows.row_count() - 1);
+            }
+            for (i, row) in entries.into_iter().enumerate() {
+                if i == rows.row_count() {
+                    rows.push(row);
+                } else if rows.row_data(i).as_ref() != Some(&row) {
+                    rows.set_row_data(i, row);
+                }
+            }
+            ui.set_entries(ModelRc::from(rows.clone()));
             chart::render(ui, state);
             return;
         }
@@ -399,26 +541,10 @@ impl View {
             }
             3 => {
                 chart::render(ui, state);
-                ui.set_periods(model(
-                    state
-                        .report
-                        .labels
-                        .iter()
-                        .zip(&state.report.points)
-                        .rev()
-                        .map(|(label, v)| Rank {
-                            name: label.clone().into(),
-                            a: bytes(v[0].total()).into(),
-                            b: bytes(v[1].total()).into(),
-                            c: if !state.system && v[2].total() == 0 {
-                                "—".into()
-                            } else {
-                                bytes(v[2].total()).into()
-                            },
-                            alt: bytes(v[3].total()).into(),
-                            icon_text: bytes(chart::selected(*v, 0).total()).into(),
-                            ..Default::default()
-                        }),
+                ui.set_periods(history_rows(
+                    &state.report,
+                    ui.get_history_sort(),
+                    state.system,
                 ));
             }
             _ => {}
@@ -496,24 +622,18 @@ pub fn run(preview: bool, hidden: bool, screens: bool) -> Result<()> {
         }
     });
     let weak = ui.as_weak();
-    let v = view.clone();
     ui.on_pick(move |key| {
         let Some(ui) = weak.upgrade() else {
             return;
         };
         if ui.get_page() == 0 {
-            let current = v.borrow().current.clone();
-            if let Some(data) = current
-                && let Some(f) = data
-                    .live
-                    .iter()
-                    .find(|f| key.as_str().split('\n').next() == Some(&f.id))
-            {
+            if let Some(row) = ui.get_entries().iter().find(|row| row.key == key) {
                 ui.set_page(2);
                 ui.set_range(0);
                 ui.set_page_num(0);
-                ui.set_route(f.route as i32);
-                ui.set_term(f.host.clone().into());
+                ui.set_route(row.code);
+                ui.set_list_term(Default::default());
+                ui.set_term(row.address);
                 ui.set_selected(key);
             }
         } else {
@@ -581,6 +701,8 @@ pub fn run(preview: bool, hidden: bool, screens: bool) -> Result<()> {
         ui.show()?;
         visible.0.set(true);
     }
+    let rendered = Cell::new(0);
+    sync_brand(&ui, &rendered);
     let weak = ui.as_weak();
     let updates = worker.updates.clone();
     let refresh = Timer::default();
@@ -627,6 +749,7 @@ pub fn run(preview: bool, hidden: bool, screens: bool) -> Result<()> {
             }
             let mut v = view.borrow_mut();
             if visible.0.get() {
+                sync_brand(&ui, &rendered);
                 v.show(&ui, &data, false);
             }
             v.current = Some(data);
@@ -643,7 +766,7 @@ struct ViewVisible(Cell<bool>);
 
 /// 仅限 --screenshots 的独立进程。全程使用内存样本，不读取真实用户记录或触发 UAC。
 fn inspect(ui: &Desktop) -> Result<Timer> {
-    use slint::Model;
+    use slint::platform::{PointerEventButton, WindowEvent};
     let dest = std::env::current_dir()?.join(".qa");
     std::fs::create_dir_all(&dest)?;
     let timer = Timer::default();
@@ -652,6 +775,21 @@ fn inspect(ui: &Desktop) -> Result<Timer> {
     timer.start(TimerMode::Repeated, Duration::from_millis(720), move || {
         let Some(ui) = weak.upgrade() else {
             return;
+        };
+        let pointer = |x, y, click| {
+            let position = slint::LogicalPosition::new(x, y);
+            ui.window()
+                .dispatch_event(WindowEvent::PointerMoved { position });
+            if click {
+                ui.window().dispatch_event(WindowEvent::PointerPressed {
+                    position,
+                    button: PointerEventButton::Left,
+                });
+                ui.window().dispatch_event(WindowEvent::PointerReleased {
+                    position,
+                    button: PointerEventButton::Left,
+                });
+            }
         };
         if step == 3 {
             if let Some(row) = ui.get_entries().row_data(2) {
@@ -685,6 +823,31 @@ fn inspect(ui: &Desktop) -> Result<Timer> {
                 ui.set_route(3);
                 ui.invoke_update();
             }
+            // 只在演示进程中派发窗口事件，不移动用户的系统鼠标。
+            9 => {
+                ui.window().set_size(slint::LogicalSize::new(1220., 800.));
+                ui.invoke_navigate(1);
+            }
+            10 => pointer(1040., 262., false),
+            11 => ui.invoke_navigate(0),
+            12 => pointer(284., 552., true),
+            13 => pointer(1145., 514., true),
+            14 => pointer(1145., 514., true),
+            15 => ui.invoke_navigate(2),
+            16 => {
+                pointer(726., 300., true);
+                for key in ["y", "o", "u"] {
+                    ui.window()
+                        .dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+                    ui.window()
+                        .dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+                }
+            }
+            17 => pointer(932., 344., true),
+            18 => pointer(740., 382., false),
+            19 => ui.invoke_navigate(3),
+            20 => pointer(1158., 454., true),
+            21 => pointer(1158., 454., true),
             _ => {
                 let _ = slint::quit_event_loop();
             }
@@ -692,4 +855,91 @@ fn inspect(ui: &Desktop) -> Result<Timer> {
         step += 1;
     });
     Ok(timer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pinned_row_follows_connection_not_application_or_sample_index() {
+        let entry = |key: &str, n: &str| Entry {
+            key: key.into(),
+            name: "Chrome".into(),
+            down: n.into(),
+            ..Default::default()
+        };
+        let pinned = entry("B", "0 B/s");
+        let mut rows = vec![
+            entry("B", "2 MB/s"),
+            entry("A", "1 MB/s"),
+            entry("C", "110 B/s"),
+        ];
+        keep_position(&mut rows, 1, pinned.clone());
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1].key, "B");
+        assert_eq!(rows[1].down, "2 MB/s");
+        rows.remove(1);
+        keep_position(&mut rows, 1, pinned);
+        assert_eq!(rows[1].down, "暂无活动");
+        assert_eq!(rows[1].up, "—");
+        assert_eq!(rows[2].key, "C");
+    }
+
+    #[test]
+    fn history_uses_column_peaks_and_keeps_zero_empty() {
+        let point = |proxy, direct| {
+            [
+                Bytes { down: proxy, up: 0 },
+                Bytes {
+                    down: direct,
+                    up: 0,
+                },
+                Bytes::default(),
+                Bytes::default(),
+            ]
+        };
+        let report = crate::data::Report {
+            labels: vec!["12-31".into(), "01-01".into(), "01-02".into()],
+            points: vec![point(2000, 10), point(1000, 20), point(0, 0)],
+            ..Default::default()
+        };
+        let order = SortKey {
+            column: Column::Time,
+            ascending: true,
+        };
+        let days = history_rows(&report, order, false);
+        let row = days.row_data(0).unwrap();
+        assert_eq!(row.label, "12-31");
+        assert_eq!(row.values.row_data(0).unwrap().fraction, 1.);
+        assert_eq!(row.values.row_data(1).unwrap().fraction, 0.5);
+        assert_eq!(row.values.row_data(2).unwrap().amount, "—");
+        assert!(
+            days.row_data(2)
+                .unwrap()
+                .values
+                .iter()
+                .all(|cell| cell.fraction == 0.)
+        );
+        let sorted = history_rows(
+            &report,
+            SortKey {
+                column: Column::Total,
+                ascending: true,
+            },
+            true,
+        );
+        assert_eq!(sorted.row_data(0).unwrap().label, "01-02");
+        assert_eq!(
+            sorted
+                .row_data(2)
+                .unwrap()
+                .values
+                .row_data(4)
+                .unwrap()
+                .fraction,
+            1.
+        );
+        assert_eq!(report.labels[0], "12-31");
+    }
 }

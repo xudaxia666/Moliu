@@ -79,11 +79,15 @@ fn add(hwnd: HWND) -> bool {
     let mut d = data(hwnd);
     d.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     d.uCallbackMessage = CALLBACK;
-    // Windows MAKEINTRESOURCEW(1)，数值为编译到 EXE 的图标资源编号。
+    // 根据 Windows 小图标尺寸直接选取 ICO 对应帧，避免先加载默认尺寸再二次缩放。
     d.hIcon = unsafe {
-        LoadIconW(
+        LoadImageW(
             GetModuleHandleW(null()),
             std::ptr::without_provenance::<u16>(1),
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_SHARED,
         )
     };
     if d.hIcon.is_null() {

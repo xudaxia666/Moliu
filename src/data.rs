@@ -1,4 +1,4 @@
-use crate::{model::*, subscription::Subscriptions};
+use crate::{Column, SortKey, model::*, subscription::Subscriptions};
 use anyhow::{Result, anyhow, ensure};
 use chrono::{DateTime, Datelike, Days, Local, NaiveDate, TimeZone};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -12,8 +12,9 @@ pub struct Query {
     pub date: String,
     pub end_date: String,
     pub term: String,
+    pub list_term: String,
     pub filter: i32,
-    pub sort: i32,
+    pub sort: SortKey,
     pub offset: i32,
 }
 #[derive(Clone, Default)]
@@ -259,17 +260,25 @@ pub fn report(db: &Connection, q: &Query, t: i64) -> Result<Report> {
         } else {
             "app,host,node,route"
         };
-        let sort = match q.sort {
-            1 => "sum(down) DESC",
-            2 => "sum(up) DESC",
-            3 => "max(last) DESC",
-            _ => "sum(down)+sum(up) DESC",
+        let sort = match q.sort.column {
+            Column::Download => "sum(down)",
+            Column::Upload => "sum(up)",
+            Column::Last => "max(last)",
+            Column::Name => "app COLLATE NOCASE",
+            Column::Address => "host COLLATE NOCASE",
+            Column::Route => "route",
+            Column::Node => "node COLLATE NOCASE",
+            _ => "sum(down)+sum(up)",
         };
+        let direction = if q.sort.ascending { "ASC" } else { "DESC" };
+        // 两个条件取交集。对整个日期范围筛选、排序以后再分页，行数相等时保证翻页顺序稳定。
+        let fields = "lower(app || char(10) || host || char(10) || node || char(10) || ip || char(10) || rule || char(10) || chain || char(10) || protocol || char(10) || path || char(10) || port)";
         // 排序和分组只来自内部固定枚举。用户输入按字面值查找，不作为 SQL 模式。
         let sql=format!("SELECT id,route,app,path,host,ip,port,protocol,node,chain,rule,sum(up),sum(down),min(start),max(last)
           FROM traffic WHERE bucket>=?1 AND bucket<?2 AND (?3=0 OR route=?3)
-          AND (?4='' OR instr(lower(app || char(10) || host || char(10) || node || char(10) || ip || char(10) || rule || char(10) || chain || char(10) || protocol || char(10) || path),?4)>0)
-          GROUP BY {grouping} ORDER BY {sort},id LIMIT ?5 OFFSET ?6");
+          AND (?4='' OR instr({fields},?4)>0)
+          AND (?5='' OR instr({fields},?5)>0)
+          GROUP BY {grouping} ORDER BY {sort} {direction},id,route,node LIMIT ?6 OFFSET ?7");
         let mut stmt = db.prepare_cached(&sql)?;
         let cursor = stmt.query_map(
             params![
@@ -278,6 +287,11 @@ pub fn report(db: &Connection, q: &Query, t: i64) -> Result<Report> {
                 if detail { q.filter } else { 0 },
                 if detail {
                     q.term.trim().to_lowercase()
+                } else {
+                    String::new()
+                },
+                if detail {
+                    q.list_term.trim().to_lowercase()
                 } else {
                     String::new()
                 },
@@ -318,6 +332,75 @@ pub fn report(db: &Connection, q: &Query, t: i64) -> Result<Report> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn detail_search_and_numeric_order_precede_pagination() {
+        let mut db = open(true).unwrap();
+        let t = now();
+        let mut rows = (1..=105)
+            .map(|i| Flow {
+                id: format!("conn-{i:03}"),
+                route: Route::Proxy,
+                app: "Toolbox".into(),
+                host: format!("alpha-{i:03}.example"),
+                node: "日本专线".into(),
+                port: "8443".into(),
+                rule: "service".into(),
+                bytes: Bytes {
+                    down: i * 1024,
+                    up: 110 - i,
+                },
+                last: t - i as i64,
+                start: t - 500,
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        // 两个关键词必须同时命中一条记录，另一走向的同域名记录不能进入筛选结果。
+        rows.push(Flow {
+            route: Route::Direct,
+            id: "other-route".into(),
+            ..rows[0].clone()
+        });
+        rows.push(Flow {
+            app: "another".into(),
+            id: "other-app".into(),
+            ..rows[0].clone()
+        });
+        record(&mut db, t, &rows, &Subscriptions::default()).unwrap();
+        let mut q = Query {
+            page: 2,
+            term: "TOOL".into(),
+            filter: 1,
+            sort: SortKey {
+                column: Column::Download,
+                ascending: false,
+            },
+            ..Default::default()
+        };
+        let page = report(&db, &q, t).unwrap();
+        assert!(page.next);
+        assert_eq!(page.rows.len(), 100);
+        assert_eq!(page.rows[0].id, "conn-105");
+        q.offset = 1;
+        let next = report(&db, &q, t).unwrap();
+        assert_eq!(next.rows.len(), 5);
+        assert_eq!(next.rows[4].id, "conn-001");
+        q.offset = 0;
+        q.list_term = " ALPHA-001 ".into();
+        let matches = report(&db, &q, t).unwrap();
+        assert_eq!(matches.rows.len(), 1);
+        assert_eq!(matches.rows[0].id, "conn-001");
+        assert_eq!(matches.totals, page.totals);
+        q.list_term = "%".into();
+        assert!(report(&db, &q, t).unwrap().rows.is_empty());
+        q.list_term = "8443".into();
+        q.sort.ascending = true;
+        assert_eq!(report(&db, &q, t).unwrap().rows[0].id, "conn-001");
+        q.sort.column = Column::Address;
+        assert_eq!(report(&db, &q, t).unwrap().rows[0].id, "conn-001");
+        q.sort.column = Column::Upload;
+        assert_eq!(report(&db, &q, t).unwrap().rows[0].id, "conn-105");
+    }
+
     #[test]
     fn persistence_ranges_and_filter() {
         let mut db = open(true).unwrap();

@@ -1,16 +1,17 @@
 import { LineEdit, CheckBox, ListView, ScrollView, AboutSlint } from "std-widgets.slint";
-import { Choice, Search, Entry, Rank, Stat, PlanInfo, Theme, T, Muted, Head, Glyph, Rule, VRule, Act, Nav, Dot, Summary, Plot, NameCell, Way, FlowTable } from "widgets.slint";
-export { Entry, Rank, Stat, PlanInfo }
+import { Choice, Search, Entry, Rank, Stat, PlanInfo, Theme, T, Muted, Head, Glyph, Rule, VRule, Act, Nav, Dot, Summary, Plot, NameCell, Way, FlowTable, Column, SortKey, SortHeader, Period, DataBar, PlanMeter } from "widgets.slint";
+export { Entry, Rank, Stat, PlanInfo, Column, SortKey, Period }
 
 export component Desktop inherits Window {
     title: root.preview ? "墨流 · 示例数据" : "墨流";
     icon: root.logo;
     default-font-family:"Microsoft YaHei UI";
     default-font-size:14px;
-    background:#ffffff;
+    background:Theme.bg;
     min-width:1000px; min-height:640px;
     preferred-width:1220px;preferred-height:800px;
     in property <image> logo;
+    in property <image> brand;
     in property <image> river;
     in property <bool> preview;
     in property <bool> online;
@@ -21,7 +22,7 @@ export component Desktop inherits Window {
     in property <string> warning;
     in property <string> notice;
     in property <string> monthly;
-    in property <string> current-plan;
+    in property <PlanInfo> current-plan;
     in property <string> plan-error;
     in property <[PlanInfo]> plans;
     in property <[Stat]> summary;
@@ -29,7 +30,7 @@ export component Desktop inherits Window {
     in property <[Entry]> entries;
     in property <[Rank]> ranks;
     in property <[Entry]> breakdown;
-    in property <[Rank]> periods;
+    in property <[Period]> periods;
     in property <Entry> detail;
     in property <image> plot;
     in property <[string]> x-labels;
@@ -42,7 +43,16 @@ export component Desktop inherits Window {
     in-out property <int> group:0;
     in-out property <int> range:0;
     in-out property <int> span:1;
-    in-out property <int> order:0;
+    in-out property <SortKey> live-sort;
+    in-out property <SortKey> rank-sort;
+    in-out property <SortKey> breakdown-sort;
+    in-out property <SortKey> detail-sort;
+    in-out property <SortKey> history-sort:{column:Column.time,ascending:false};
+    in-out property <int> watched-index:-1;
+    in-out property <Entry> watched-row;
+    in-out property <string> list-term;
+    private property <int> order:0;
+    private property <[Column]> detail-fields:[Column.total,Column.download,Column.upload,Column.last,Column.name,Column.address,Column.route,Column.node];
     in-out property <int> page-num:0;
     in-out property <string> term;
     in-out property <string> selected;
@@ -69,7 +79,8 @@ export component Desktop inherits Window {
     property <[string]> symbols:["\u{e9d9}","\u{eb05}","\u{ea37}","\u{e9d2}","\u{e8c7}"];
     property <[string]> routes:["全部","代理","Clash 直连","未经过 Clash","待确认"];
     public function navigate(i:int) {
-        root.page=i;root.selected="";root.term="";root.route=0;
+        root.page=i;root.selected="";root.term="";root.list-term="";root.route=0;
+        root.watched-index=-1;
         root.page-num=0;root.confirming=false;root.form-notice="";
         root.range=i==3 ? 2 : 0;
         root.update();
@@ -78,19 +89,38 @@ export component Desktop inherits Window {
         root.selected="";root.page-num=0;root.update();
     }
     function drill(search:string,code:int){
-        root.term=search;root.route=code;root.page=2;root.reset-query();
+        root.term=search;root.list-term="";root.route=code;root.page=2;root.reset-query();
+    }
+    public function arrange-detail(s:SortKey){
+        root.detail-sort=s;
+        root.order=s.column==Column.download ? 1 : s.column==Column.upload ? 2 : s.column==Column.last ? 3 :
+            s.column==Column.name ? 4 : s.column==Column.address ? 5 : s.column==Column.route ? 6 : s.column==Column.node ? 7 : 0;
+        root.reset-query();
+    }
+    public function watch-connection(item:Entry, position:int) {
+        if root.watched-index>=0 && root.watched-row.key==item.key {
+            root.watched-index=-1;
+        } else {
+            root.watched-row=item;
+            root.watched-index=position;
+        }
+        root.update();
     }
     HorizontalLayout { x:0px;y:0px;width:100%;height:100%;
         sidebar := Rectangle {
             width:root.width<1090px ? 159px : 182px;
-            background:#f7f7f6;
+            background:Theme.sidebar;
             VerticalLayout {x:0px;y:0px;width:100%;height:100%;
                 padding-left:10px;padding-right:10px;spacing:4px;padding-bottom:12px;
                 Rectangle {
                     height:85px;
                     HorizontalLayout {padding-left:10px;spacing:10px;
-                        Rectangle {width:42px; Image {source:root.logo;width:42px;height:42px;image-fit:contain;}}
-                        T {text:"墨流";font-size:27px;font-weight:800;letter-spacing:1px;}
+                        Rectangle {width:42px; Image {source:root.brand;width:42px;height:42px;image-fit:contain;}}
+                        VerticalLayout {
+                            alignment:center;
+                            T {text:"墨流"; height:31px;font-size:25px;font-weight:800;letter-spacing:2px;}
+                            T {text:"MOLIU";height:16px; font-family:"Segoe UI"; font-size:10px; color:Theme.accent;letter-spacing:3.3px;font-weight:650;}
+                        }
                     }
                 }
                 for n[i] in root.symbols : Nav {
@@ -98,14 +128,19 @@ export component Desktop inherits Window {
                     clicked=>{root.navigate(i);}
                 }
                 Rectangle {vertical-stretch:1; min-height:12px;}
-                Rectangle {height:sidebar.width - 3px; Image {x:-10px;source:root.river; width:sidebar.width;image-fit:fill;}}
+                Rectangle {
+                    height:min(root.height - 465px,sidebar.width * 1.52);
+                    Image {x:-10px;source:root.river; width:sidebar.width;height:100%;image-fit:cover;}
+                    Rectangle {x:-10px;width:sidebar.width;
+                        background:@linear-gradient(180deg,Theme.sidebar 0%,#07132000 17%,#07132000 81%,Theme.sidebar 100%);}
+                }
                 for i in 2 : Rectangle {
                     height:25px;
+                    TouchArea {mouse-cursor:pointer; clicked=>{root.navigate(5);}}
                     HorizontalLayout {padding-left:9px; spacing:7px;
-                        Dot {tone:(i==0 ? root.online : root.system-on) ? #149565 : #cc8121;}
+                        Dot {tone:(i==0 ? root.online : root.system-on) ? Theme.tint(2) : Theme.tint(3);}
                         T {text:i==0 ? root.status : root.sys-status;font-size:12px;min-width:0px;}
                     }
-                    TouchArea {mouse-cursor:pointer; clicked=>{root.navigate(5);}}
                 }
                 Rectangle {height:5px;}
                 Rule {}
@@ -121,13 +156,19 @@ export component Desktop inherits Window {
                 HorizontalLayout {
                     height:57px; spacing:10px;
                     T {text: root.titles[root.page];font-size:25px;font-weight:700;horizontal-stretch:0;}
-                    if root.preview: Muted {text:"示例数据";color:#a96014;}
+                    Rectangle {width:22px;
+                        for n in 3: Rectangle {
+                            x:6px*n; width:3px;height:17px; transform-rotation:18deg;
+                            background:Theme.accent.with-alpha(0.82 - 0.27*n);
+                        }
+                    }
+                    if root.preview: Muted {text:"示例数据";color:Theme.tint(3);}
                     Rectangle {horizontal-stretch:1;}
                     if root.page==0: HorizontalLayout {
                         spacing:3px;alignment:end;
                         for name[i] in root.routes : Act {
                             label:name;subtle:true; chosen:root.route==i;
-                            clicked=>{root.route=i;root.reset-query();}
+                            clicked=>{if root.route!=i {root.watched-index=-1;} root.route=i;root.reset-query();}
                         }
                     }
                     if root.page==2: Search {
@@ -151,23 +192,21 @@ export component Desktop inherits Window {
                 }
                 if root.warning!="": T {height:31px;color:Theme.red;text:root.warning;}
                 if !root.system-on && root.page<4: Rectangle {
-                    height:40px;background:#fff7e9;border-radius:5px;
+                    height:40px;background:#312922;border-radius:5px;
                     HorizontalLayout {padding-left:12px;padding-right:7px;spacing:9px;
-                        Glyph {text:"\u{e72e}";color:#905e1e;font-size:16px;}
-                        T {text:"系统采集尚未开启，无法统计未经过 Clash 的流量";font-size:13px;color:#875419;min-width:0px;}
+                        Glyph {text:"\u{e72e}";color:Theme.tint(3);font-size:16px;}
+                        T {text:"系统采集尚未开启，无法统计未经过 Clash 的流量";font-size:13px;color:#ffd698;min-width:0px;}
                         Act {plain:true;label:"授权系统采集";clicked=>{root.authorize();}}
                     }
                 }
                 if root.page==0 : VerticalLayout {
-                    if root.current-plan!="": Rectangle {
-                        height:43px;
+                    if root.current-plan.active: Rectangle {
+                        height:47px;
                         HorizontalLayout {
-                            spacing:7px;
-                            Glyph {text:"\u{e8c7}";font-size:15px;color:Theme.gray;}
-                            T {text:root.current-plan;font-size:13px;color:#5b5e67;min-width:0px;}
+                            spacing:12px;
+                            PlanMeter {plan:root.current-plan;}
                             Act {plain:true;label:"订阅详情  ›";clicked=>{root.navigate(4);}}
                         }
-                        Rule {y:parent.height - 1px;}
                     }
                     HorizontalLayout {
                         height:root.height<720px ? 76px : 95px;
@@ -177,35 +216,48 @@ export component Desktop inherits Window {
                             VerticalLayout {
                                 padding-left: i==0 ? 0px : 21px;
                                 alignment:center;spacing:3px;
-                                T {text:s.title;font-size:14px;color:i==0 ? #09756e : i==1 ? Theme.red : #4b5058; height:21px;}
+                                T {text:s.title;font-size:14px;color:i==0 ? Theme.accent : i==1 ? Theme.red : Theme.gray; height:21px;}
                                 HorizontalLayout {
                                     height:40px;spacing:6px;alignment:start;
-                                    T {text:s.amount;font-size:root.width<1100px ? 27px : 32px;font-weight:650;}
-                                    T {text:s.unit;font-size:16px;color:#474c52;}
+                                    T {text:s.amount;font-size:root.width<1100px ? 27px : 32px;font-weight:650;color:i==0 ? #7cebee : i==1 ? #ff9c88 : Theme.ink;}
+                                    T {text:s.unit;font-size:16px;color:Theme.gray;}
                                 }
                             }
                         }
                     }
                     HorizontalLayout {
                         height:35px;spacing:7px;
-                        Dot {tone:#107878;}
+                        Dot {tone:Theme.accent;}
                         T {text:"下载";width:31px;}
                         Rectangle {width:11px;}
-                        Dot {tone:#cf442c;}
+                        Dot {tone:Theme.sun;}
                         T {text:"上传";width:31px;} Rectangle {horizontal-stretch:1;}
                         Choice {width:149px;model:["最近 1 分钟","最近 5 分钟"];current-index<=>root.span;selected(v)=>{root.update();}}
                     }
                     Rectangle {height:9px;}
                     Plot {plot:root.plot;x-labels:root.x-labels;y-labels:root.y-labels;hints:root.hints;
-                        height:min(300px,max(119px,root.height*0.31 - 17px));}
+                        height:0.8 * min(300px,max(119px,root.height*0.31 - 17px));}
                     Rectangle {height:7px;}
                     Rule {}
                     HorizontalLayout {
                         height:46px;
-                        Head {text:"当前占用";}
-                        Act {label:"查看连接  ›";plain:true;clicked=>{root.drill("",root.route);}}
+                        spacing:9px;
+                        Head {text:"当前占用";horizontal-stretch:0;}
+                        if root.watched-index<0: Muted {text:"单击固定位置，双击查看连接";font-size:12px;}
+                        if root.watched-index>=0: Act {plain:true;label:"取消固定";clicked=>{root.watched-index=-1;root.update();}}
+                        Rectangle {horizontal-stretch:1;}
+                        Act {label:"查看连接  ›";plain:true;clicked=>{
+                            if root.watched-index>=0 {root.pick(root.watched-row.key);}
+                            else {root.drill("",root.route);}
+                        }}
                     }
-                    FlowTable {entries:root.entries;live:true;vertical-stretch:1;empty:"正在等待此类流量";choose(key)=>{root.pick(key);}}
+                    FlowTable {
+                        entries:root.entries;live:true;vertical-stretch:1;empty:"正在等待此类流量";
+                        selected:root.watched-index>=0 ? root.watched-row.key : "";
+                        sort-key:root.live-sort;sorted(s)=>{root.live-sort=s;root.update();}
+                        choose(item,i)=>{root.watch-connection(item,i);}
+                        open(key)=>{root.pick(key);}
+                    }
                 }
                 if root.page==1: VerticalLayout {
                     Summary {amounts:root.summary;}
@@ -221,8 +273,13 @@ export component Desktop inherits Window {
                                     Search {width:min(170px,left.width - 188px);placeholder-text:"搜索"+["应用","域名","节点"][root.group];text<=>root.term;edited(v)=>{root.selected="";root.update();}}
                                 }
                                 HorizontalLayout {height:33px;padding-left:6px;padding-right:19px;spacing:5px;
-                                    Muted {text:["应用","域名","节点"][root.group];}
-                                    for s in ["代理","Clash 直连","未经过 Clash"]: Muted {width:left.width*0.185;text:s;horizontal-alignment:right;font-size:12px;}
+                                    SortHeader {label:["应用","域名","节点"][root.group];horizontal-stretch:1;
+                                        column:name;sort-key:root.rank-sort;sorted(s)=>{root.rank-sort=s;root.update();}}
+                                    for label[i] in ["代理","Clash 直连","未经过 Clash"]: SortHeader {
+                                        width:max(89px,left.width*0.185);label:label;align-end:true;size:12px;
+                                        column:[Column.proxy,Column.direct,Column.outside][i];sort-key:root.rank-sort;
+                                        sorted(s)=>{root.rank-sort=s;root.update();}
+                                    }
                                 }
                                 Rule {}
                                 Rectangle {
@@ -231,23 +288,23 @@ export component Desktop inherits Window {
                                     ListView {
                                         for r in root.ranks: Rectangle {
                                             height:61px; width:left.width - 14px;border-radius:4px;
-                                            background:r.name==root.selected ? #edf3ff : select-area.has-hover ? #f7f7f7 : transparent;
+                                            background:r.name==root.selected ? Theme.selected : select-area.has-hover ? Theme.hover : transparent;
+                                            select-area := TouchArea {mouse-cursor:pointer;clicked=>{root.selected=r.name;root.update();}}
                                             HorizontalLayout {padding-left:6px;padding-right:5px;spacing:5px;
                                                 Rectangle {
                                                     horizontal-stretch:1;
                                                     NameCell {height:32px;y:8px;label:r.name;icon:r.icon;has-icon:r.has-icon;fallback:root.group==0 ? "\u{e71d}" : "\u{e774}";}
                                                     strip := Rectangle {
-                                                        height:5px;y:43px;x:28px;width:parent.width - 35px;background:#e1e4e9;border-radius:2px;clip:true;
+                                                        height:5px;y:43px;x:28px;width:parent.width - 35px;background:Theme.track;border-radius:2px;clip:true;
                                                         Rectangle {x:0px;width:r.x*parent.width;background:Theme.tint(1);}
                                                         Rectangle {x:r.x*parent.width;width:r.y*parent.width;background:Theme.tint(2);}
                                                         Rectangle {x:(r.x + r.y)*parent.width;width:r.z*parent.width;background:Theme.tint(3);}
                                                         Rectangle {x:(r.x + r.y + r.z)*parent.width;width:r.other*parent.width;background:Theme.tint(4);}
                                                     }
                                                 }
-                                                for n in [r.a,r.b,r.c]: T {width:left.width*0.185;text:n;horizontal-alignment:right;font-size:13px;}
+                                                for n in [r.a,r.b,r.c]: T {width:max(89px,left.width*0.185);text:n;horizontal-alignment:right;font-size:13px;}
                                             }
                                             Rule {y:parent.height - 1px;}
-                                            select-area := TouchArea {mouse-cursor:pointer;clicked=>{root.selected=r.name;root.update();}}
                                         }
                                     }
                                 }
@@ -262,16 +319,18 @@ export component Desktop inherits Window {
                                     Act {label:"查看连接  ›";plain:true;enabled:root.selected!="";clicked=>{root.drill(root.selected,0);}}
                                 }
                                 HorizontalLayout {height:29px;padding-right:16px;spacing:4px;
-                                    Muted {text:root.group==1 ? "应用" : "域名 / IP";}
-                                    Muted {text:"走向";width:106px;}
-                                    Muted {text:"出口";width:inspector.width*0.2;}
-                                    Muted {text:"用量";horizontal-alignment:right;width:75px;}
+                                    SortHeader {label:root.group==1 ? "应用" : "域名 / IP";horizontal-stretch:1;
+                                        column:address;sort-key:root.breakdown-sort;sorted(s)=>{root.breakdown-sort=s;root.update();}}
+                                    SortHeader {label:"走向";width:106px;column:Column.route;sort-key:root.breakdown-sort;sorted(s)=>{root.breakdown-sort=s;root.update();}}
+                                    SortHeader {label:"出口";width:inspector.width*0.2;column:node;sort-key:root.breakdown-sort;sorted(s)=>{root.breakdown-sort=s;root.update();}}
+                                    SortHeader {label:"用量";align-end:true;width:75px;column:total;sort-key:root.breakdown-sort;sorted(s)=>{root.breakdown-sort=s;root.update();}}
                                 }
                                 Rule {}
                                 ListView {
                                     for f in root.breakdown: Rectangle {
                                         height:47px;width:inspector.width - 14px;
-                                        background: sub-tap.has-hover ? #f6f7f8 : transparent;
+                                        background: sub-tap.has-hover ? Theme.hover : transparent;
+                                        sub-tap := TouchArea {mouse-cursor:pointer;clicked=>{root.drill(f.address,f.code);}}
                                         HorizontalLayout {spacing:4px;
                                             T {text:f.address;font-size:13px;min-width:0px;}
                                             Way {code:f.code;width:106px;}
@@ -279,7 +338,6 @@ export component Desktop inherits Window {
                                             T {text:f.down;horizontal-alignment:right;width:75px;font-size:13px;}
                                         }
                                         Rule {y:parent.height - 1px;}
-                                        sub-tap := TouchArea {mouse-cursor:pointer;clicked=>{root.drill(f.address,f.code);}}
                                     }
                                 }
                                 Rule {}
@@ -299,11 +357,22 @@ export component Desktop inherits Window {
                             label:l;subtle:true;chosen:root.route==i;
                             clicked=>{root.route=i;root.reset-query();}
                         }
-                        Rectangle {horizontal-stretch:1;}
-                        Choice {model:["按用量排序","按下载排序","按上传排序","最近活动"];current-index<=>root.order;width:147px;selected(v)=>{root.reset-query();}}
+                        Rectangle {width:7px;}
+                        Search {horizontal-stretch:1; min-width:100px; text<=>root.list-term;
+                            placeholder-text:"在结果中搜索"; edited(v)=>{root.reset-query();}}
+                        Rectangle {width:7px;}
+                        Choice {
+                            model:["按用量排序","按下载排序","按上传排序","按活动时间","按应用排序","按目标排序","按走向排序","按出口排序"];
+                            current-index<=>root.order;width:135px;
+                            selected(v)=>{root.arrange-detail({column:root.detail-fields[root.order],ascending:root.order>=4});}
+                        }
                     }
                     Rule {}
-                    FlowTable {entries:root.entries;selected:root.selected;vertical-stretch:1;choose(key)=>{root.pick(key);}}
+                    FlowTable {entries:root.entries;selected:root.selected;vertical-stretch:1;
+                        empty:root.term!="" || root.list-term!="" ? "没有匹配的连接" : "这段时间还没有记录";
+                        sort-key:root.detail-sort;sorted(s)=>{root.arrange-detail(s);}
+                        choose(item,i)=>{root.pick(item.key);}
+                    }
                     if root.has-next || root.page-num>0 : HorizontalLayout {height:36px;spacing:8px;alignment:end;
                         Act {label:"上一页";enabled:root.page-num>0;plain:true;clicked=>{root.page-num -= 1;root.selected="";root.update();}}
                         Muted {text:"第 " + (root.page-num + 1) + " 页";}
@@ -326,27 +395,27 @@ export component Desktop inherits Window {
                     Summary {amounts:root.summary;}
                     HorizontalLayout {height:39px;
                         Head {text:root.range==0 || root.range==1 ? "分时用量" : "每日用量";}
+                        Muted {text:"条长按各列峰值对比";font-size:12px;}
                         Muted {text:root.dates; horizontal-alignment:right;}
                     }
                     Plot {plot:root.plot;height:min(254px,root.height*0.29); x-labels:root.x-labels;y-labels:root.y-labels;hints:root.hints;}
                     Rectangle {height:15px;}
                     Rule {}
-                    HorizontalLayout {height:37px; padding-left:8px; padding-right:22px;
-                        for h[i] in ["时间","代理","Clash 直连","未经过 Clash","待确认","合计"]: Muted {
-                            width:(main.width - main.gap*2 - 30px)/6;
-                            text:h; horizontal-alignment:i==0 ? left : right;
+                    HorizontalLayout {height:37px; padding-left:8px; padding-right:22px;spacing:14px;
+                        for h[i] in ["时间","代理","Clash 直连","未经过 Clash","待确认","合计"]: SortHeader {
+                            width:(main.width - main.gap*2 - 100px)/6;
+                            label:h;align-end:i>0;sort-key:root.history-sort;
+                            column:[Column.time,Column.proxy,Column.direct,Column.outside,Column.unknown,Column.total][i];
+                            sorted(s)=>{root.history-sort=s;root.update();}
                         }
                     }
                     Rule {}
                     ListView {
                         for p in root.periods: Rectangle {
                             height:40px;width:main.width - main.gap*2 - 14px;
-                            HorizontalLayout {padding-left:8px;padding-right:8px;
-                                for v[i] in [p.name,p.a,p.b,p.c,p.alt,p.icon-text] : T {
-                                    width:(main.width - main.gap*2 - 30px)/6;
-                                    text:v;horizontal-alignment:i==0 ? left : right;
-                                    font-weight:i==5 ? 650 : 400;
-                                }
+                            HorizontalLayout {padding-left:8px;padding-right:8px;spacing:14px;
+                                T {width:(main.width - main.gap*2 - 100px)/6; text:p.label;}
+                                for item in p.values : DataBar {width:(main.width - main.gap*2 - 100px)/6;value:item;}
                             }
                             Rule {y:parent.height - 1px;}
                         }
@@ -383,7 +452,7 @@ export component Desktop inherits Window {
                                         }
                                     }
                                     track := Rectangle {
-                                        height:8px;border-radius:4px;background:#e9edf3;clip:true;
+                                        height:8px;border-radius:4px;background:Theme.track;clip:true;
                                         Rectangle {x:0px;width:p.fraction*track.width;background:p.fraction>=0.9 ? Theme.red:Theme.tint(1);}
                                     }
                                     HorizontalLayout {height:34px;
@@ -391,7 +460,7 @@ export component Desktop inherits Window {
                                         Muted {text:p.checked;horizontal-alignment:right;}
                                     }
                                     Muted {text:p.progress;height:23px;}
-                                    T {text:p.message!=""?p.message:(!p.enabled && !p.busy ? "仅支持 HTTPS 校准，或稍后再试" : "只查询用量响应头，不更新节点");font-size:12px;color:p.message!="" ? #855315:Theme.gray; height:25px;}
+                                    T {text:p.message!=""?p.message:(!p.enabled && !p.busy ? "仅支持 HTTPS 校准，或稍后再试" : "只查询用量响应头，不更新节点");font-size:12px;color:p.message!="" ? Theme.tint(3):Theme.gray; height:25px;}
                                     Rectangle {}
                                     Rule {}
                                 }
@@ -412,13 +481,13 @@ export component Desktop inherits Window {
                             Head {text:"采集状态";height:29px;}
                             HorizontalLayout {
                                 height:38px; spacing:10px;
-                                Dot {tone:root.online ? #0c8a62 : #c57d18;}
+                                Dot {tone:root.online ? Theme.tint(2) : Theme.tint(3);}
                                 T {text:root.status+"   ·   "+root.transport;}
                                 Act {label:"重新连接";clicked=>{root.reconnect();}}
                             }
                             HorizontalLayout {
                                 height:38px;spacing:10px;
-                                Dot {tone:root.system-on ? #0c8a62 : #c57d18;}
+                                Dot {tone:root.system-on ? Theme.tint(2) : Theme.tint(3);}
                                 T {text:"Windows 系统流量   ·   "+root.sys-status;}
                                 if !root.system-on: Act {label:"授权系统采集";clicked=>{root.authorize();}}
                             }
@@ -476,7 +545,7 @@ export component Desktop inherits Window {
             }
             if root.notice!="": Rectangle {
                 y:parent.height - 75px;width:min(parent.width - 20px,msg.preferred-width + 40px);height:39px;
-                x:(parent.width - self.width)/2; background:#282a2efa;border-radius:6px;
+                x:(parent.width - self.width)/2; background:#204153fa;border-radius:6px;
                 msg := T {text:root.notice;color:white;horizontal-alignment:center;}
             }
         }

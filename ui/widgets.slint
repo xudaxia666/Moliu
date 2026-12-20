@@ -5,22 +5,34 @@ export struct Entry {
     stamp: string, meta: string, track: string, icon: image, has-icon: bool,
 }
 export struct Rank {
-    name:string, icon-text:string, a:string, b:string, c:string, alt:string, x:float, y:float, z:float,
+    name:string, a:string, b:string, c:string, x:float, y:float, z:float,
     other:float, icon:image, has-icon:bool
 }
 export struct Stat { title:string, amount:string, unit:string, code:int, fraction:float }
+export struct Period { label:string, values:[Stat] }
+export enum Column { total, download, upload, last, name, address, route, node, proxy, direct, outside, unknown, time }
+export struct SortKey { column:Column, ascending:bool }
 export struct PlanInfo {
     key:string, name:string, url:string, active:bool, usage:string, left:string,
     expires:string, checked:string, progress:string, message:string, fraction:float,
-    busy:bool, enabled:bool, expired:bool,
+    busy:bool, enabled:bool, expired:bool, remaining-ratio:float,
 }
 export global Theme {
-    out property <color> ink:#1f2226;
-    out property <color> gray:#73777d;
-    out property <color> red:#c33520;
-    out property <color> line:#e6e6e5;
+    out property <color> ink:#e8f2f6;
+    out property <color> gray:#a3b5c7;
+    out property <color> red:#ff7869;
+    out property <color> line:#273b4b;
+    out property <color> accent:#54e2e4;
+    out property <color> sun:#ff806d;
+    out property <color> muted:#81a2b5;
+    out property <color> hover:#172c3b;
+    out property <color> selected:#143646;
+    out property <color> track:#213849;
+    out property <color> panel:#111f2c;
+    out property <color> bg:#0d1824;
+    out property <color> sidebar:#071320;
     public pure function tint(code:int)->color {
-        return code == 1 ? #2862c7 : code == 2 ? #08795c : code == 3 ? #986018 : #757a83;
+        return code == 1 ? #54b7ff : code == 2 ? #49e6ad : code == 3 ? #ffb35d : #b09ee6;
     }
     public pure function caption(code:int)->string {
         return code == 1 ? "代理" : code == 2 ? "Clash 直连" : code == 3 ? "未经过 Clash" : "待确认";
@@ -31,6 +43,18 @@ export component T inherits Text {
     color: Theme.ink;
     vertical-alignment:center;
     overflow:elide;
+    // 只展示已经传入界面的文字。脱敏后的订阅地址不会还原为原始链接。
+    if root.preferred-width > root.width && root.width > 0px : Tooltip {
+        Rectangle {
+            width:min(480px, root.preferred-width + 24px);
+            background:#1b3040;border-color:#497383;border-width:1px;
+            border-radius:5px;
+            VerticalLayout {
+                padding-left:10px;padding-right:10px;padding-top:7px;padding-bottom:7px;
+                Text {text:root.text;font-size:13px;color:white;wrap:char-wrap;}
+            }
+        }
+    }
 }
 export component Muted inherits T {
     font-size:13px;
@@ -51,6 +75,74 @@ export component Rule inherits Rectangle {
 export component VRule inherits Rectangle {
     width:1px; background:Theme.line;
 }
+export component SortHeader inherits Rectangle {
+    in property <string> label;
+    in property <Column> column;
+    in property <SortKey> sort-key;
+    in property <bool> align-end;
+    in property <length> size:13px;
+    callback sorted(SortKey);
+    private property <bool> active:root.sort-key.column==root.column;
+    private property <bool> alphabetical: root.column==Column.name || root.column==Column.address ||
+        root.column==Column.route || root.column==Column.node;
+    function toggle() {
+        root.sorted({column:root.column,ascending:root.active ? !root.sort-key.ascending : root.alphabetical});
+    }
+    min-width:0px;
+    HorizontalLayout {
+        alignment:root.align-end ? end : start;
+        spacing:3px;
+        T { text:root.label;min-width:0px;font-size:root.size;
+            color:root.active ? Theme.accent : hit.has-hover ? Theme.ink : Theme.gray;
+            font-weight:root.active ? 600 : 400; }
+        T { text: root.active ? (root.sort-key.ascending ? "↑" : "↓") : "↕";
+            color:root.active ? Theme.accent : hit.has-hover ? Theme.ink : #788fa2;
+            font-size:13px;width:12px;horizontal-alignment:center;
+        }
+    }
+    hit := TouchArea {mouse-cursor:pointer;clicked=>{root.toggle();}}
+    accessible-role:button;
+    accessible-label:root.label + (root.active ? (root.sort-key.ascending ? "升序" : "降序") : "排序");
+    accessible-action-default=>{root.toggle();}
+}
+
+export component DataBar inherits Rectangle {
+    in property <Stat> value;
+    private property <color> tone: value.code==0 ? Theme.accent : Theme.tint(value.code);
+    if root.value.fraction>0: Rectangle {
+        x:0px; height:24px;
+        width:max(2px,(parent.width - 1px)*root.value.fraction);
+        border-radius:3px;background:root.tone.with-alpha(0.21);
+        Rectangle {x:0px;y:parent.height - 3px;height:3px;border-radius:1px;background:root.tone.with-alpha(0.7);}
+    }
+    T {x:0px;width:parent.width - 5px;text:root.value.amount;horizontal-alignment:right;font-weight:root.value.code==0 ? 650 : 400;}
+}
+
+export component PlanMeter inherits Rectangle {
+    in property <PlanInfo> plan;
+    private property <float> ratio:plan.remaining-ratio;
+    private property <color> tone: ratio<0 ? Theme.gray : plan.expired || ratio<=0.1 ? Theme.red : ratio<=0.2 ? Theme.tint(3) : Theme.accent;
+    horizontal-stretch:1;
+    min-width:0px;
+    Rectangle {
+        x:0px; width:100%; height:35px; border-radius:6px; clip:true; background:Theme.panel;
+        if root.ratio>0: Rectangle {
+            x:0px;width:root.ratio*parent.width; background:root.tone.with-alpha(0.19);
+            Rectangle {y:parent.height - 3px;height:3px; background:root.tone;}
+        }
+        HorizontalLayout {
+            padding-left:11px;padding-right:12px;padding-bottom:2px;spacing:10px;
+            Glyph {text:"\u{e8c7}";color:root.tone;font-size:16px;}
+            T {text:root.plan.name;font-weight:600;min-width:0px;max-width:root.width*0.22;}
+            T {text:"剩余 " + root.plan.left; color:root.tone;font-weight:700; font-size:15px;}
+            if root.ratio>=0: T {text:round(root.ratio*1000)/10 + "%";color:root.tone;font-weight:600;}
+            Muted {text:"本机估算";color:#b7d5db;}
+            Rectangle {horizontal-stretch:1;}
+            T {text:(root.plan.expired ? "已到期  " : "到期  ") + root.plan.expires;
+                color:root.plan.expired ? Theme.red : #c5dce3;font-size:13px;}
+        }
+    }
+}
 export component Act inherits Rectangle {
     in property <string> label;
     in property <bool> primary:false;
@@ -65,12 +157,12 @@ export component Act inherits Rectangle {
     height:33px;
     border-radius:5px;
     border-width:root.chosen || root.plain || root.subtle ? 0px : 1px;
-    border-color:root.primary ? Theme.red : #dddfdf;
-    background: root.primary ? (area.has-hover ? #aa2b19 : Theme.red) :
-        root.chosen ? #f9e8e4 : area.has-hover && root.enabled ? #f2f2f2 : #ffffff00;
+    border-color:root.primary ? Theme.accent : #385369;
+    background: root.primary ? (area.has-hover ? #8ef2ef : Theme.accent) :
+        root.chosen ? Theme.selected : area.has-hover && root.enabled ? Theme.hover : #ffffff00;
     opacity:root.enabled ? 1.0 : 0.53;
     inner := T {text:root.label;horizontal-alignment:center;
-        color:root.primary ? white : root.chosen || root.plain ? Theme.red : Theme.ink;
+        color:root.primary ? #071a26 : root.chosen || root.plain ? Theme.accent : Theme.ink;
         font-weight:root.chosen ? 600 : 400;
     }
     }
@@ -100,11 +192,12 @@ export component Nav inherits Rectangle {
     callback clicked();
     height:42px;
     border-radius:6px;
-    background:root.chosen ? #f8e6e2 : area.has-hover ? #ededeb : transparent;
+    background:root.chosen ? @linear-gradient(90deg,#154353,#102934) : area.has-hover ? Theme.hover : transparent;
+    if root.chosen : Rectangle {x:0px; width:3px; height:26px; background:Theme.accent;border-radius:1.5px;}
     HorizontalLayout {
         padding-left:13px;spacing:11px;
-        Glyph { text:root.symbol; color:root.chosen ? Theme.red : Theme.ink; font-size:18px;}
-        T { text:root.title; color:root.chosen ? Theme.red : Theme.ink; font-size:15px; font-weight:root.chosen ? 650 : 450; }
+        Glyph { text:root.symbol; color:root.chosen ? Theme.accent : Theme.ink; font-size:18px;}
+        T { text:root.title; color:root.chosen ? Theme.accent : Theme.ink; font-size:15px; font-weight:root.chosen ? 650 : 450; }
     }
     area := TouchArea {mouse-cursor:pointer; clicked=>{root.clicked();}}
     accessible-role:button;accessible-label:root.title;accessible-action-default=>{root.clicked();}
@@ -123,13 +216,13 @@ export component Summary inherits Rectangle {
             spacing:8px;
             alignment:start;
             Dot {tone:Theme.tint(s.code);border-radius:2px;}
-            T {text:s.title;color:#494e55;}
+            T {text:s.title;color:Theme.gray;}
             T {text:s.amount; font-size:21px;font-weight:650;}
-            Muted {text:s.unit;color:#303438;}
+            Muted {text:s.unit;color:Theme.gray;}
         }
     }
     if root.bar : Rectangle {
-        y:54px;height:8px;border-radius:3px;clip:true;background:#efefed;
+        y:54px;height:8px;border-radius:3px;clip:true;background:Theme.track;
         HorizontalLayout {
             for s in root.amounts : Rectangle { width:parent.width*s.fraction; background:Theme.tint(s.code); }
             Rectangle {horizontal-stretch:1;}
@@ -150,9 +243,11 @@ export component Plot inherits Rectangle {
     }
     chart := Rectangle {
         x:root.pad; y:10px; width:parent.width - self.x - 20px; height:parent.height - 40px;
+        background:@linear-gradient(180deg,#0d1824,#0e1d2b);
+        for mark[j] in 25 : Rectangle {x:parent.width*j/24;width:1px;background:mod(j,4)==0 ? #23394a : #142737;}
         for l[i] in root.y-labels: Rectangle {
             y:i*parent.height/max(1,root.y-labels.length - 1);
-            height:1px;background:#e9ebed;
+            height:1px;background:#243a4a;
         }
         Image { source:root.plot; width:100%;height:100%; image-fit:fill; }
         for v[i] in root.x-labels : Muted {
@@ -162,12 +257,12 @@ export component Plot inherits Rectangle {
         }
         hover := TouchArea {mouse-cursor:crosshair;}
         if hover.has-hover && root.hints.length > 0 : Rectangle {
-            width:1px; background:#b4b8bf; x:hover.mouse-x;
+            width:1px; background:Theme.accent; x:hover.mouse-x;
         }
         if hover.has-hover && root.hints.length > 0 : Rectangle {
             x:min(max(0px,hover.mouse-x + (hover.mouse-x > parent.width - self.width - 10px ? -self.width - 9px : 9px)),parent.width - self.width);
             y:0px; width:178px;height:min(parent.height + 5px,info.preferred-height + 16px);
-            background:#fffffffa;border-radius:5px;border-color:#dadde1;border-width:1px;
+            background:#142637fa;border-radius:5px;border-color:#427082;border-width:1px;
             info := T { x:11px; width:parent.width - 20px;
                 text:root.hints[max(0,min(root.hints.length - 1,round((root.hints.length - 1)*hover.mouse-x / hover.width)))];
                 font-size:12px;
@@ -183,7 +278,7 @@ export component NameCell inherits Rectangle {
     HorizontalLayout {
         spacing:8px;
         if root.has-icon: Rectangle {width:20px; Image {source:root.icon;width:20px;height:20px;image-fit:contain;} }
-        if !root.has-icon: Glyph {text:root.fallback;color:#747f90;font-size:16px;}
+        if !root.has-icon: Glyph {text:root.fallback;color:Theme.muted;font-size:16px;}
         T {text:root.label; horizontal-stretch:1; min-width:0px;}
     }
 }
@@ -199,20 +294,23 @@ export component FlowTable inherits Rectangle {
     in property <string> selected;
     in property <string> empty:"这段时间还没有记录";
     in property <bool> live:false;
-    callback choose(string);
+    in property <SortKey> sort-key;
+    callback sorted(SortKey);
+    callback choose(Entry, int);
+    callback open(string);
     property <length> w: self.width - 17px;
     VerticalLayout {
         Rectangle {
             height:36px;
             HorizontalLayout {
-                width:root.w; padding-left:8px;padding-right:4px; spacing:6px;
-                Muted {text:"应用";width:root.w*0.175;}
-                Muted {text:"目标地址";horizontal-stretch:1;}
-                Muted {text:"走向";width:113px;}
-                Muted {text:"实际出口";width:root.w*0.145;}
-                Muted {text:root.live ? "下载速度" : "下载";width:root.w*0.115;horizontal-alignment:right;}
-                Muted {text:root.live ? "上传速度" : "上传";width:root.w*0.115;horizontal-alignment:right;}
-                if !root.live: Muted {text:"最后活动";width:92px;horizontal-alignment:right;}
+                x:0px; width:root.w; padding-left:8px;padding-right:4px; spacing:6px;
+                SortHeader {label:"应用";width:root.w*0.175;column:name;sort-key:root.sort-key;sorted(s)=>{root.sorted(s);}}
+                SortHeader {label:"目标地址";horizontal-stretch:1;column:address;sort-key:root.sort-key;sorted(s)=>{root.sorted(s);}}
+                SortHeader {label:"走向";width:113px;column:route;sort-key:root.sort-key;sorted(s)=>{root.sorted(s);}}
+                SortHeader {label:"实际出口";width:root.w*0.145;column:node;sort-key:root.sort-key;sorted(s)=>{root.sorted(s);}}
+                SortHeader {label:root.live ? "下载速度" : "下载";width:root.w*0.115;align-end:true;column:download;sort-key:root.sort-key;sorted(s)=>{root.sorted(s);}}
+                SortHeader {label:root.live ? "上传速度" : "上传";width:root.w*0.115;align-end:true;column:upload;sort-key:root.sort-key;sorted(s)=>{root.sorted(s);}}
+                if !root.live: SortHeader {label:"最后活动";width:92px;align-end:true;column:last;sort-key:root.sort-key;sorted(s)=>{root.sorted(s);}}
             }
         }
         Rule {}
@@ -220,12 +318,17 @@ export component FlowTable inherits Rectangle {
             vertical-stretch:1;
             if root.entries.length==0 : Muted {text:root.empty; horizontal-alignment:center;}
             ListView {
-                for row in root.entries: Rectangle {
+                for row[i] in root.entries: Rectangle {
                     width:body.width - 15px;
                     height:42px;
-                    background:root.selected==row.key ? (row.code==2 ? #e7f5ed : row.code==3 ? #fdf3df : #eef3fc) : tap.has-hover ? #f7f8fa : transparent;
+                    background:root.selected==row.key ? Theme.tint(row.code).with-alpha(0.16) : tap.has-hover ? Theme.hover : transparent;
+                    tap := TouchArea {
+                        mouse-cursor:pointer;
+                        clicked=>{root.choose(row,i);}
+                        double-clicked=>{if root.live {root.open(row.key);}}
+                    }
                     HorizontalLayout {
-                        width:root.w;padding-left:8px;padding-right:4px;spacing:6px;
+                        x:0px;width:root.w;padding-left:8px;padding-right:4px;spacing:6px;
                         NameCell {label:row.name;has-icon:row.has-icon;icon:row.icon;width:root.w*0.175;}
                         T {text:row.address;horizontal-stretch:1;min-width:0px;}
                         Way {code:row.code;width:113px;}
@@ -234,9 +337,8 @@ export component FlowTable inherits Rectangle {
                         T {text:row.up;width:root.w*0.115;horizontal-alignment:right;}
                         if !root.live: Muted {text:row.stamp;width:92px;horizontal-alignment:right;}
                     }
-                    Rule {y:parent.height - 1px;background:#eeeeed;}
+                    Rule {y:parent.height - 1px;background:#203241;}
                     if row.key==root.selected: Rectangle {x:0px;width:3px;background:Theme.tint(row.code);}
-                    tap := TouchArea {mouse-cursor:pointer;clicked=>{root.choose(row.key);}}
                 }
             }
         }

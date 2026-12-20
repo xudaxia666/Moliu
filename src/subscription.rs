@@ -72,6 +72,7 @@ pub struct Card {
     pub expiration: String,
     pub checked: String,
     pub fraction: f32,
+    pub remaining_ratio: Option<f32>,
     pub note: String,
     pub busy: bool,
     pub can_check: bool,
@@ -345,6 +346,10 @@ impl Subscriptions {
                         .zip(size)
                         .map(|(u, n)| (u as f32 / n as f32).min(1.))
                         .unwrap_or_default(),
+                    // 额度或已用量缺失时不画余量，避免把缺失值解释为满额。
+                    remaining_ratio: remaining
+                        .zip(size)
+                        .map(|(n, total)| n as f32 / total as f32),
                     expiration: datetime(expire, "%Y-%m-%d %H:%M"),
                     expired: expire > 0 && expire <= now(),
                     checked: format!(

@@ -88,8 +88,22 @@ impl Drop for Worker {
 fn seed(db: &mut rusqlite::Connection, plans: &Subscriptions) -> Result<Vec<Flow>> {
     let t = now();
     let examples = [
-        ("chrome.exe", "youtube.com", 1, "香港 01", 3250, 26),
-        ("Steam.exe", "steamcontent.com", 1, "日本 02", 1480, 48),
+        (
+            "chrome.exe",
+            "youtube.com",
+            1,
+            "香港 01 · 高速流媒体专线 · HK-01",
+            3250,
+            26,
+        ),
+        (
+            "Steam.exe",
+            "content-delivery.steamcontent.com",
+            1,
+            "日本 02",
+            1480,
+            48,
+        ),
         ("chrome.exe", "bilibili.com", 2, "DIRECT", 820, 32),
         ("Code.exe", "github.com", 1, "香港 01", 612, 55),
         ("Weixin.exe", "qq.com", 2, "DIRECT", 430, 46),
@@ -389,6 +403,7 @@ fn run(preview: bool, rx: mpsc::Receiver<Command>, publish: &dyn Fn(State)) -> R
                     checked: format!("服务商 · {}", datetime(t - 2000, "%m-%d %H:%M")),
                     progress: "本机新增代理用量 312 MB".into(),
                     fraction: 0.419,
+                    remaining_ratio: Some(0.581),
                     can_check: true,
                     ..Default::default()
                 }];
