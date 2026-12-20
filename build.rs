@@ -12,7 +12,7 @@ use std::{
 fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     // 应用窗口与托盘共用同一份源图，构建期生成不同 DPI 的资源。
-    for name in ["moliu", "river"] {
+    for name in ["moliu", "qingchuan"] {
         let path = format!("assets/{name}.png");
         println!("cargo:rerun-if-changed={path}");
         let mut image = image::open(&path).unwrap();
@@ -36,7 +36,7 @@ fn main() {
             }
             image = DynamicImage::ImageRgba8(pixels);
         }
-        let dim = if name == "river" { 720 } else { 256 };
+        let dim = if name == "moliu" { 256 } else { 1320 };
         image
             .resize(dim, dim, FilterType::Lanczos3)
             .save(out.join(format!("{name}.png")))
@@ -72,7 +72,7 @@ fn main() {
         .manifest_required()
         .unwrap();
     let config = slint_build::CompilerConfiguration::new()
-        .with_style("fluent-dark".into())
+        .with_style("fluent-light".into())
         .embed_resources(slint_build::EmbedResourcesKind::EmbedFiles);
     slint_build::compile_with_config("ui/app.slint", config).unwrap();
 }

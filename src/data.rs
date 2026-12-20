@@ -26,9 +26,37 @@ pub struct Report {
     pub next: bool,
     pub range_label: String,
 }
+/// 与墨影一致，保存 96 DPI 下的正文像素值，不保存可能变化的选项序号。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(from = "i32", into = "i32")]
+#[repr(i32)]
+pub enum UiFontSize {
+    Small = 13,
+    #[default]
+    Standard = 14,
+    Large = 16,
+    ExtraLarge = 18,
+}
+impl From<i32> for UiFontSize {
+    fn from(px: i32) -> Self {
+        match px {
+            13 => Self::Small,
+            16 => Self::Large,
+            18 => Self::ExtraLarge,
+            _ => Self::Standard,
+        }
+    }
+}
+impl From<UiFontSize> for i32 {
+    fn from(size: UiFontSize) -> Self {
+        size as i32
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Settings {
+    pub font_size: UiFontSize,
     pub auto: bool,
     pub retention: i32,
     pub tray: bool,
@@ -39,6 +67,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            font_size: UiFontSize::default(),
             auto: false,
             retention: 30,
             tray: true,
@@ -332,6 +361,29 @@ pub fn report(db: &Connection, q: &Query, t: i64) -> Result<Report> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ui_font_size_loads_old_preferences_and_round_trips_logical_pixels() {
+        let db = open(true).unwrap();
+        db.execute("INSERT INTO preferences VALUES(1,?)", [r#"{"retention":90,"tray":false,"auto":true,"budget":55,"watch":"example.org","spike":8}"#]).unwrap();
+        let mut settings = Settings::load(&db).unwrap();
+        assert_eq!(settings.font_size, UiFontSize::Standard);
+        for px in [13, 14, 16, 18] {
+            settings.font_size = UiFontSize::from(px);
+            settings.save(&db).unwrap();
+            let saved = Settings::load(&db).unwrap();
+            assert_eq!(i32::from(saved.font_size), px);
+            assert_eq!((saved.retention, saved.tray, saved.auto), (90, false, true));
+            assert_eq!(
+                (saved.budget, saved.spike, saved.watch.as_str()),
+                (55, 8, "example.org")
+            );
+        }
+        assert_eq!(
+            serde_json::from_str::<UiFontSize>("99").unwrap(),
+            UiFontSize::Standard
+        );
+    }
+
     #[test]
     fn detail_search_and_numeric_order_precede_pagination() {
         let mut db = open(true).unwrap();

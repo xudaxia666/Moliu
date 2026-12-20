@@ -1,0 +1,290 @@
+import { CheckBox, ScrollView, LineEdit, AboutSlint } from "std-widgets.slint";
+import { Act, T, Head, Heading, Muted, Theme, Panel, Rule, VRule, Dot, Glyph, Landscape, PlanInfo } from "widgets.slint";
+
+// 概览强调还剩多少，订阅详情强调累计使用量。未提供额度时不推算百分比。
+export component PlanBalance inherits Rectangle {
+    in property <PlanInfo> plan;
+    private property <float> ratio:plan.remaining-ratio;
+    private property <color> tone:ratio<0 ? Theme.gray : plan.expired || ratio<=0.1 ? Theme.red : ratio<=0.2 ? Theme.amber : Theme.accent;
+    height:root.width<270px ? 73px : 87px;
+    VerticalLayout {
+        spacing:7px;
+        HorizontalLayout {
+            alignment:start;height:30px;spacing:root.width<270px ? 6px : 10px;
+            T {text:"剩余";font-size:Theme.body;}
+            T {text:root.plan.left;color:root.ratio<=0.2 && root.ratio>=0 ? root.tone : Theme.ink;
+                font-size:root.width<270px ? min(Theme.heading + 1px,18px) : Theme.body + 8px;min-width:0px;font-weight:700;}
+            if root.ratio>=0: T {text:round(root.ratio*1000)/10 + "%";font-size:root.width<270px ? Theme.secondary : Theme.body + 1px;color:Theme.gray;}
+        }
+        Rectangle {
+            height:8px; border-radius:4px;clip:true;background:Theme.track;
+            if root.ratio>0: Rectangle {x:0px; width:parent.width*root.ratio; background:root.tone;border-radius:4px;}
+        }
+        HorizontalLayout {
+            spacing:6px;
+            Muted {text:"本机估算";font-size:root.width<270px ? Theme.compact : Theme.secondary;horizontal-stretch:0;}
+            T {text:root.plan.expires + (root.plan.expired ? " 已到期" : " 到期");min-width:0px;
+                font-size:root.width<270px ? Theme.compact : Theme.secondary;color:root.plan.expired ? Theme.red : Theme.gray;horizontal-alignment:right;}
+        }
+    }
+}
+
+export component PlanCard inherits Rectangle {
+    in property <PlanInfo> plan;
+    in property <image> river;
+    in property <bool> compact;
+    callback calibrate();
+    in property <bool> dense;
+    height:root.dense ? 190px : root.compact ? 224px : root.plan.active ? 308px : 261px;
+    Panel {
+        y:0px;height:parent.height - (root.dense ? 8px : 13px);clip:true;
+        if root.plan.active: Landscape {
+            art:root.river;width:parent.width*(root.width<930px ? 0.31 : 0.39);height:parent.height - 59px;
+            x:parent.width - self.width; y:parent.height - self.height;opacity:0.87;
+        }
+        VerticalLayout {
+            padding-left:root.compact ? 14px : 24px;padding-right:root.compact ? 12px : 20px;padding-top:root.dense ? 4px : root.compact ? 7px : 12px;
+            padding-bottom:root.dense ? 4px : root.compact ? 6px : 13px;
+            HorizontalLayout {
+                height:root.dense ? 33px : 39px;spacing:12px;
+                Glyph {text:"\u{e8c7}";font-size:21px;width:23px;}
+                Head {text:root.plan.name;font-size:Theme.heading;horizontal-stretch:0;min-width:0px;max-width:root.width*0.35;}
+                if root.plan.active: Rectangle {
+                    width:85px;
+                    Rectangle {height:26px;background:Theme.selected;border-radius:6px;
+                        T {text:"当前订阅";color:Theme.accent;font-size:14px;font-weight:650;horizontal-alignment:center;}
+                    }
+                }
+                Rectangle {width:1px;VRule {height:20px;}}
+                Muted {text:root.plan.url;min-width:0px;horizontal-stretch:1;font-size:Theme.secondary;}
+                Act {label:root.plan.busy?"正在校准…":"校准余量";enabled:root.plan.enabled;clicked=>{root.calibrate();}}
+            }
+            VerticalLayout {
+                width:root.width*(root.width<930px ? 0.65 : 0.56);
+                spacing:root.dense ? 1px : root.compact ? 2px : root.plan.active ? 9px : 3px;
+                HorizontalLayout {
+                    height:root.dense ? 45px : root.compact ? 53px : 69px;spacing:21px;
+                    VerticalLayout {
+                        width:root.width<930px ? 199px : root.width<1060px ? 230px : 265px;alignment:center;
+                        Muted {text:"剩余流量 · 本机估算";height:20px;font-size:Theme.body;}
+                        T {text:root.plan.left;font-size:root.compact ? Theme.body + 9px : Theme.body + 16px;font-weight:700; height:root.dense ? 25px : root.compact ? 32px : 43px;}
+                    }
+                    Rectangle {width:1px;VRule {height:parent.height*0.83;}}
+                    VerticalLayout {
+                        alignment:center;
+                        Muted {text:"到期时间";height:20px;font-size:Theme.body;}
+                        T {text:root.plan.expires+(root.plan.expired ? " · 已到期" : "");font-weight:700;
+                            font-size:root.plan.expired && root.width<1120px ? 17px : root.compact || root.plan.expired ? 20px : 25px; height:root.dense ? 25px : root.compact ? 32px : 43px;
+                            color:root.plan.expired ? Theme.red : Theme.ink;}
+                    }
+                }
+                T {text:root.plan.remaining-ratio>=0 ? "已用 " + round(root.plan.fraction*1000)/10 + "%" : "已用比例未提供";
+                    font-size:Theme.body;font-weight:600;height:21px;}
+                Rectangle {
+                    height:root.dense ? 6px : 9px;border-radius:5px;background:Theme.track;clip:true;
+                    if root.plan.fraction>0: Rectangle {x:0px;width:root.plan.fraction*parent.width;
+                        background:root.plan.fraction>=0.9 ? Theme.red : Theme.accent;border-radius:5px;}
+                }
+                HorizontalLayout {
+                    height:root.dense ? 19px : 24px;spacing:9px;
+                    Muted {text:root.plan.usage;min-width:0px;font-size:Theme.secondary;}
+                    Muted {text:root.plan.checked;horizontal-alignment:right;font-size:Theme.secondary;}
+                }
+                Muted {text:root.plan.progress;height:root.dense ? 18px : 21px;font-size:Theme.secondary;}
+                if root.plan.active && !root.dense: Rule {}
+                Muted {
+                    text:root.plan.message!="" ? root.plan.message :
+                        (!root.plan.enabled && !root.plan.busy ? "仅支持 HTTPS 校准，或稍后再试" : "只查询用量响应头，不更新节点");
+                    font-size:Theme.secondary;color:root.plan.message!="" ? Theme.amber : Theme.gray; height:root.dense ? 19px : 22px;
+                }
+            }
+        }
+    }
+}
+
+component Field inherits Rectangle {
+    in property <string> label;
+    in property <string> unit;
+    in property <string> hint;
+    in property <string> placeholder;
+    in-out property <string> value;
+    in property <bool> compact;
+    private property <bool> narrow:root.width<535px;
+    height:root.narrow ? (root.compact ? 55px : 65px) : (root.compact ? 42px : 54px);
+    HorizontalLayout {
+        height:35px;y:root.narrow ? 0px : (root.height - self.height)/2;spacing:9px;
+        T {text:root.label;width:113px;}
+        LineEdit {
+            width:root.unit!="" ? 98px : root.narrow ? 218px : 180px;
+            text<=>root.value;input-type:root.unit!="" ? InputType.number : InputType.text;
+            placeholder-text:root.placeholder;
+        }
+        if root.unit!="": Muted {text:root.unit;width:43px;font-size:Theme.secondary;}
+        if !root.narrow: Muted {text:root.hint;min-width:0px;}
+        if root.narrow: Rectangle {horizontal-stretch:1;}
+    }
+    if root.narrow: Muted {text:root.hint;font-size:Theme.compact;y:36px;height:19px;x:122px;width:parent.width - 122px;}
+}
+
+// 预览值只绑定设置草稿，仍由「保存设置」统一提交。
+component FontPicker inherits Rectangle {
+    in-out property <int> value;
+    property <[int]> sizes:[13,14,16,18];
+    private property <int> selected-index:root.value==13 ? 0 : root.value==14 ? 1 : root.value==16 ? 2 : 3;
+    height:36px;
+    HorizontalLayout {
+        spacing:7px;
+        T {text:"界面字号";font-weight:550;horizontal-stretch:0;}
+        Muted {text:root.value + " px";font-size:Theme.compact;horizontal-stretch:1;}
+        Rectangle {
+            background:Theme.header;border-radius:7px;width:219px;
+            HorizontalLayout {
+                padding:3px;spacing:1px;
+                for name[i] in ["小号","标准","大号","特大"]: Rectangle {
+                    horizontal-stretch:1; border-radius:5px;
+                    property <bool> selected:root.value==root.sizes[i];
+                    background:self.selected ? white : tap.has-hover ? Theme.selected : transparent;
+                    border-color:Theme.accent;border-width:focus.has-focus ? 1px : 0px;
+                    T {text:name;color:parent.selected ? Theme.accent : Theme.ink;
+                        font-size:Theme.secondary;font-weight:parent.selected ? 700 : 400;horizontal-alignment:center;}
+                    accessible-role:radio-button;
+                    accessible-label:name+" "+root.sizes[i]+" px";
+                    accessible-checked:self.selected;
+                    accessible-action-default=>{root.value=root.sizes[i];}
+                    focus := FocusScope {
+                        key-pressed(e)=>{
+                            if e.text==" " || e.text==Key.Return {root.value=root.sizes[i];return accept;}
+                            if e.text==Key.LeftArrow || e.text==Key.RightArrow {
+                                root.value=root.sizes[max(0,min(3,root.selected-index+(e.text==Key.LeftArrow ? -1 : 1)))];
+                                return accept;
+                            }
+                            return reject;
+                        }
+                    }
+                    tap := TouchArea {mouse-cursor:pointer;clicked=>{root.value=root.sizes[i];}}
+                }
+            }
+        }
+    }
+}
+
+export component Settings inherits Rectangle {
+    in property <bool> online;
+    in property <bool> system-on;
+    in property <string> status;
+    in property <string> transport;
+    in property <string> sys-status;
+    in property <image> river;
+    in property <string> monthly;
+    in property <string> form-notice;
+    in-out property <int> font-px;
+    in-out property <bool> auto-launch;
+    in-out property <bool> keep-tray;
+    in-out property <bool> auto-check;
+    in-out property <bool> confirming;
+    in-out property <string> budget;
+    in-out property <string> spike;
+    in-out property <string> watch;
+    in-out property <string> retention;
+    callback reconnect();
+    callback authorize();
+    callback save();
+    callback clear-data();
+    private property <bool> narrow:root.width<1120px;
+    private property <bool> compact:root.height<620px;
+    private property <bool> small:root.width<930px;
+    private property <length> inset:root.compact ? 13px : root.narrow ? 16px : 24px;
+    VerticalLayout {
+        x:0px;y:0px;width:100%;height:100%;
+        spacing:9px;
+        scroll := ScrollView {
+            HorizontalLayout {
+                width:root.width - 14px;spacing:root.small ? 9px : 16px;
+                height:max(scroll.height - 2px,root.compact ? (root.confirming ? 458px : 409px) : (root.narrow ? 514px : 490px) + (root.confirming ? 70px : 0px));
+                Panel {
+                    width:(parent.width - (root.small ? 9px : 16px))*0.49;clip:true;
+                    VerticalLayout {
+                        padding-left:root.inset;padding-right:root.inset;padding-top:root.inset;spacing:root.compact ? 4px : 6px;
+                        Heading {symbol:"\u{e701}";label:"采集状态";size:Theme.heading;height:root.small ? 25px : 34px;}
+                        HorizontalLayout {
+                            height:root.compact ? 34px : 40px;spacing:10px;
+                            Dot {tone:root.online ? Theme.tint(2) : Theme.tint(3);}
+                            T {text:root.status+"   ·   "+root.transport;horizontal-stretch:1;min-width:0px;}
+                            Act {label:"重新连接";clicked=>{root.reconnect();}}
+                        }
+                        HorizontalLayout {
+                            height:root.compact ? 34px : 38px;spacing:10px;
+                            Dot {tone:root.system-on ? Theme.tint(2) : Theme.tint(3);}
+                            T {text:"Windows 系统流量   ·   "+root.sys-status;horizontal-stretch:1;min-width:0px;}
+                            if !root.system-on: Act {label:"授权系统采集";clicked=>{root.authorize();}}
+                        }
+                        Muted {text:"通过 Windows ETW 采集 TCP / UDP 字节数。授权仅用于独立采集进程，退出后自动停止。";
+                            wrap:word-wrap;height:root.compact ? 39px : 43px;font-size:root.narrow ? Theme.compact : Theme.secondary;}
+                        Rule {}
+                        Heading {symbol:"\u{e9e9}";label:"常规";size:Theme.heading;height:root.compact ? 26px : 40px;}
+                        FontPicker {value<=>root.font-px;}
+                        CheckBox {text:"启动 Windows 时在托盘运行";checked<=>root.auto-launch;height:root.compact ? 25px : 31px;font-size:Theme.body;}
+                        CheckBox {text:"关闭窗口后继续在托盘监控";checked<=>root.keep-tray;height:root.compact ? 25px : 31px;font-size:Theme.body;}
+                        CheckBox {text:"每 15 分钟自动校准当前订阅用量";
+                            font-size:Theme.body;checked<=>root.auto-check;height:root.compact ? 27px : 34px;}
+                        Muted {text:"仅向当前 HTTPS 订阅地址发送 HEAD 请求读取用量，不请求节点列表、修改 Clash 设置或重载内核。";
+                            wrap:word-wrap;height:root.compact ? 39px : 43px;font-size:root.narrow ? Theme.compact : Theme.secondary;}
+                        Landscape {art:root.river;vertical-stretch:1;min-height:0px;min-width:0px;opacity:0.85;}
+                    }
+                }
+                Panel {
+                    horizontal-stretch:1;
+                    VerticalLayout {
+                        padding:root.inset;spacing:root.compact ? 4px : 9px;alignment:start;
+                        Heading {symbol:"\u{ea8f}";label:"用量提醒";size:Theme.heading;height:root.small ? 25px : 34px;}
+                        Field {compact:root.compact;label:"每月代理预算";value<=>root.budget;unit:"GB";hint:"本月已记录 "+root.monthly+"，填 0 关闭";}
+                        Field {compact:root.compact;label:"代理速度提醒";value<=>root.spike;unit:"MB/s";hint:"达到时提示用量最高的应用，填 0 关闭";}
+                        Field {compact:root.compact;label:"关注域名走向";value<=>root.watch;placeholder:"例如 github.com";hint:"走向变化时提醒，留空关闭";}
+                        if !root.compact: Rectangle {height:14px;}
+                        Rule {}
+                        Heading {symbol:"\u{eda2}";label:"本地记录";size:Theme.heading;height:root.compact ? 31px : 47px;}
+                        HorizontalLayout {
+                            height:36px;spacing:9px;
+                            T {text:"保留天数";width:root.narrow ? 79px : 88px;}
+                            LineEdit {width:root.narrow ? 68px : 86px;text<=>root.retention;input-type:number;}
+                            Muted {text:"天";width:17px;}
+                            if !root.narrow: Muted {text:"1 至 365 天，保存后清理超期历史";min-width:0px;}
+                            if root.narrow: Rectangle {horizontal-stretch:1;}
+                            Act {label:"清除历史";danger:true;clicked=>{root.confirming=true;}}
+                        }
+                        if root.narrow: Muted {text:"1 至 365 天，保存后清理超期历史";height:21px;font-size:Theme.secondary;}
+                        if root.confirming: VerticalLayout {
+                            height:60px;
+                            T {text:"将永久清空连接与流量历史，保留订阅余量和设置。";color:Theme.red;font-size:14px;}
+                            HorizontalLayout {height:36px;spacing:8px;alignment:end;
+                                Act {label:"取消";clicked=>{root.confirming=false;}}
+                                Act {label:"确认清除";primary:true;danger:true;clicked=>{root.confirming=false;root.clear-data();}}
+                            }
+                        }
+                        Muted {text:"仅在本机记录应用、地址、规则、出口及收发量，不采集通信正文。";
+                            wrap:word-wrap;height:39px;font-size:root.narrow ? Theme.compact : Theme.secondary;}
+                    }
+                }
+            }
+        }
+        Rule {}
+        HorizontalLayout {
+            height:root.small ? 41px : 54px;spacing:root.small ? 6px : 12px;padding-left:10px;padding-right:10px;
+            Glyph {text:"\u{e946}";}
+            T {text:"关于墨流    0.1.0    ·    MIT    ·    xudaxia666";font-size:root.small ? Theme.compact : Theme.secondary;horizontal-stretch:0;}
+            Rectangle {width:1px;VRule {height:23px;}}
+            // 署名组件需完整展示版本和官网，在独立弹窗内保留其原生链接。
+            credit := Act {label:"Made with Slint";size:Theme.secondary;plain:true;clicked=>{about.show();}}
+            about := PopupWindow {
+                x:credit.x;y:-116px;
+                Rectangle {
+                    background:white;border-radius:8px;border-color:Theme.border;border-width:1px;
+                    width:260px;height:114px;
+                    AboutSlint {}
+                }
+            }
+            T {text:root.form-notice;color:Theme.red;font-size:Theme.secondary;min-width:0px;horizontal-stretch:1;}
+            Act {label:"保存设置";primary:true;clicked=>{root.save();}}
+        }
+    }
+}

@@ -30,9 +30,11 @@ fn asset(raw: &[u8]) -> Image {
         data.height(),
     ))
 }
-// 侧栏按实际屏幕像素预缩放，避免软件渲染器在高倍率缩小时直接抽样导致白色河流锯齿。
+// 顶栏按实际屏幕像素预缩放，避免软件渲染器在高倍率缩小时直接抽样导致白色河流锯齿。
 fn sync_brand(ui: &Desktop, rendered: &Cell<u32>) {
-    let side = (42. * ui.window().scale_factor()).round().max(1.) as u32;
+    let side = (ui.get_brand_side() * ui.window().scale_factor())
+        .round()
+        .max(1.) as u32;
     if rendered.replace(side) == side {
         return;
     }
@@ -280,12 +282,19 @@ impl View {
             .unwrap_or(0)
             .max(1) as f32;
         let selected = ui.get_selected();
-        let focus = groups
+        let focused = groups
             .iter()
             .find(|(k, _)| *k == selected.as_str())
-            .or_else(|| groups.first())
-            .map(|(k, _)| *k)
-            .unwrap_or("");
+            .or_else(|| groups.first());
+        let focus = focused.map(|(k, _)| *k).unwrap_or("");
+        // 选中项与右侧标题共用同一个可执行文件图标，按域名和节点查看时不沿用应用图标。
+        let icon = if group == 0 {
+            focused.and_then(|(_, (_, path))| self.icon(path))
+        } else {
+            None
+        };
+        ui.set_has_focus_icon(icon.is_some());
+        ui.set_focus_icon(icon.unwrap_or_default());
         ui.set_selected(focus.into());
         ui.set_ranks(model(groups.into_iter().map(|(key, (v, path))| {
             let icon = if group == 0 { self.icon(path) } else { None };
@@ -350,6 +359,9 @@ impl View {
         ui.set_monthly(bytes(state.monthly).into());
         if self.version != state.settings_version {
             self.version = state.settings_version;
+            // 仅使用已落盘的设置更新全局字号，普通采样刷新不覆盖正在预览的选项。
+            ui.set_saved_font_px(state.settings.font_size.into());
+            ui.set_font_px(state.settings.font_size.into());
             ui.set_keep_tray(state.settings.tray);
             ui.set_auto_check(state.settings.auto);
             ui.set_budget(state.settings.budget.to_string().into());
@@ -391,8 +403,8 @@ impl View {
             };
             let measure = |n| if unavailable { "—".into() } else { speed(n) };
             ui.set_metrics(model([
-                stat("↓  下载速度", measure(rate.down), 0, 0.),
-                stat("↑  上传速度", measure(rate.up), 0, 0.),
+                stat("下载速度", measure(rate.down), 0, 0.),
+                stat("上传速度", measure(rate.up), 0, 0.),
                 stat(
                     if rt == 0 {
                         "今日已记录"
@@ -447,6 +459,7 @@ impl View {
             if state.error.is_empty() || state.q.page != page {
                 ui.set_entries(Default::default());
                 ui.set_ranks(Default::default());
+                ui.set_has_focus_icon(false);
                 ui.set_breakdown(Default::default());
                 ui.set_periods(Default::default());
                 ui.set_plot(Image::default());
@@ -465,6 +478,11 @@ impl View {
                 .as_ref()
                 .is_some_and(|old| Arc::ptr_eq(&old.report, &state.report))
         {
+            // 窗口缩放时仅重画当前查询的曲线，不重新查询，也不重建列表和选中状态。
+            let size = ui.get_plot().size();
+            if matches!(page, 2 | 3) && (size.width, size.height) != chart::plot_size(ui) {
+                chart::render(ui, state);
+            }
             return;
         }
         ui.set_dates(state.report.range_label.clone().into());
@@ -565,6 +583,7 @@ fn save(ui: &Desktop, tx: &mpsc::Sender<Command>) -> Result<()> {
         "请填写单个域名"
     );
     let cfg = Settings {
+        font_size: ui.get_font_px().into(),
         retention: retention as i32,
         budget: num(ui.get_budget())?,
         spike: num(ui.get_spike())?,
@@ -595,7 +614,7 @@ pub fn run(preview: bool, hidden: bool, screens: bool) -> Result<()> {
     ))));
     ui.set_river(asset(include_bytes!(concat!(
         env!("OUT_DIR"),
-        "/river.png"
+        "/qingchuan.png"
     ))));
     ui.set_start_date(datetime(now() - 86400 * 6, "%Y-%m-%d").into());
     ui.set_end_date(datetime(now(), "%Y-%m-%d").into());
@@ -771,7 +790,7 @@ fn inspect(ui: &Desktop) -> Result<Timer> {
     std::fs::create_dir_all(&dest)?;
     let timer = Timer::default();
     let weak = ui.as_weak();
-    let mut step = 0;
+    let mut step: usize = 0;
     timer.start(TimerMode::Repeated, Duration::from_millis(720), move || {
         let Some(ui) = weak.upgrade() else {
             return;
@@ -791,12 +810,37 @@ fn inspect(ui: &Desktop) -> Result<Timer> {
                 });
             }
         };
+        // 顶栏和表格使用窗口逻辑坐标，截图覆盖实际点击路径，不移动系统鼠标。
+        let nav = |x| {
+            pointer(x, 30., true);
+            pointer(162., 30., false);
+        };
         if step == 3 {
             if let Some(row) = ui.get_entries().row_data(2) {
                 ui.invoke_pick(row.key);
             }
             step += 1;
             return;
+        }
+        // 只在隔离截图中覆盖展示状态，验证未授权、空订阅不会压住操作入口。
+        if step == 33 || step == 34 {
+            ui.set_system_on(false);
+            ui.set_sys_status("等待 Windows 授权".into());
+            ui.set_current_plan(PlanInfo::default());
+        }
+        // 同一窗口连续渲染短值、长值与换单位的极端情况，便于检查四项指标是否横跳。
+        if (36..=38).contains(&step) {
+            let amounts = [
+                ["0 B/s", "7 B/s", "0 B", "1"],
+                ["1023 MB/s", "99.9 GB/s", "1023 GB", "99999"],
+                ["1.48 KB/s", "633 B/s", "1.31 GB", "70"],
+            ][step - 36];
+            ui.set_metrics(model(
+                ["下载速度", "上传速度", "今日已记录", "活跃连接"]
+                    .into_iter()
+                    .zip(amounts)
+                    .map(|(title, n)| stat(title, n.to_owned(), 0, 0.)),
+            ));
         }
         let bitmap = ui.window().take_snapshot().unwrap();
         image::save_buffer(
@@ -808,12 +852,12 @@ fn inspect(ui: &Desktop) -> Result<Timer> {
         )
         .unwrap();
         match step {
-            0 => ui.invoke_navigate(1),
-            1 => ui.invoke_navigate(2),
+            0 => nav(311.),
+            1 => nav(410.),
             2 => {}
-            4 => ui.invoke_navigate(3),
-            5 => ui.invoke_navigate(4),
-            6 => ui.invoke_navigate(5),
+            4 => nav(507.),
+            5 => nav(605.),
+            6 => nav(809.),
             7 => {
                 ui.window().set_size(slint::LogicalSize::new(1000., 640.));
                 ui.invoke_navigate(0);
@@ -823,19 +867,18 @@ fn inspect(ui: &Desktop) -> Result<Timer> {
                 ui.set_route(3);
                 ui.invoke_update();
             }
-            // 只在演示进程中派发窗口事件，不移动用户的系统鼠标。
             9 => {
                 ui.window().set_size(slint::LogicalSize::new(1220., 800.));
                 ui.invoke_navigate(1);
             }
-            10 => pointer(1040., 262., false),
+            10 => pointer(1010., 377., false),
             11 => ui.invoke_navigate(0),
-            12 => pointer(284., 552., true),
-            13 => pointer(1145., 514., true),
-            14 => pointer(1145., 514., true),
+            12 => pointer(284., 534., true),
+            13 => pointer(1145., 500., true),
+            14 => pointer(1145., 500., true),
             15 => ui.invoke_navigate(2),
             16 => {
-                pointer(726., 300., true);
+                pointer(726., 365., true);
                 for key in ["y", "o", "u"] {
                     ui.window()
                         .dispatch_event(WindowEvent::KeyPressed { text: key.into() });
@@ -843,11 +886,63 @@ fn inspect(ui: &Desktop) -> Result<Timer> {
                         .dispatch_event(WindowEvent::KeyReleased { text: key.into() });
                 }
             }
-            17 => pointer(932., 344., true),
-            18 => pointer(740., 382., false),
+            17 => pointer(932., 408., true),
+            18 => pointer(740., 437., false),
             19 => ui.invoke_navigate(3),
             20 => pointer(1158., 454., true),
             21 => pointer(1158., 454., true),
+            22 => {
+                ui.window().set_size(slint::LogicalSize::new(1000., 640.));
+                ui.invoke_navigate(1);
+            }
+            23 => ui.invoke_navigate(3),
+            24 => ui.invoke_navigate(4),
+            25 => ui.invoke_navigate(5),
+            26 => {
+                // 只验证表单校验和确认提示，演示进程也不执行清除。
+                ui.set_retention("0".into());
+                ui.invoke_save();
+                ui.set_confirming(true);
+            }
+            27 => {
+                ui.set_retention("30".into());
+                ui.invoke_navigate(2);
+                ui.set_range(5);
+                ui.invoke_update();
+            }
+            28 => {
+                ui.window().set_size(slint::LogicalSize::new(1220., 800.));
+                ui.invoke_navigate(0);
+                ui.set_route(1);
+                ui.invoke_update();
+            }
+            29 => pointer(613., 270., false),
+            30 => pointer(313., 533., true),
+            31 => pointer(1133., 455., true),
+            32 => ui.invoke_navigate(0),
+            33 => ui.invoke_navigate(5),
+            34 => pointer(421., 763., true),
+            35 => {
+                pointer(161., 30., true);
+                ui.window().set_size(slint::LogicalSize::new(854., 560.));
+                ui.invoke_navigate(0);
+            }
+            36 | 37 => {}
+            38 => ui.invoke_navigate(5),
+            39 => pointer(374., 301., true),
+            40 => ui.invoke_save(),
+            41 => ui.invoke_navigate(0),
+            42 => ui.invoke_navigate(1),
+            43 => ui.invoke_navigate(2),
+            44 => ui.invoke_navigate(3),
+            45 => ui.invoke_navigate(4),
+            46 => ui.invoke_navigate(5),
+            47 => pointer(207., 301., true),
+            48 => ui.invoke_navigate(0),
+            49 => ui.invoke_navigate(5),
+            50 => pointer(319., 301., true),
+            51 => ui.invoke_save(),
+            52 => ui.invoke_navigate(0),
             _ => {
                 let _ = slint::quit_event_loop();
             }

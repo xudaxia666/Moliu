@@ -393,20 +393,38 @@ fn run(preview: bool, rx: mpsc::Receiver<Command>, publish: &dyn Fn(State)) -> R
                 for f in &mut state.live {
                     f.bytes = f.bytes.rate(420.);
                 }
-                state.plans = vec![Card {
-                    name: "示例订阅".into(),
-                    domain: "https://example.org/••••".into(),
-                    active: true,
-                    confirmed: "服务商已用 83.5 GB  /  总量 200 GB".into(),
-                    remains: "116.2 GB".into(),
-                    expiration: datetime(t + 86400 * 32, "%Y-%m-%d %H:%M"),
-                    checked: format!("服务商 · {}", datetime(t - 2000, "%m-%d %H:%M")),
-                    progress: "本机新增代理用量 312 MB".into(),
-                    fraction: 0.419,
-                    remaining_ratio: Some(0.581),
-                    can_check: true,
-                    ..Default::default()
-                }];
+                // 两个演示订阅用于对照当前与非当前卡片。演示模式下校准不会发起网络请求。
+                state.plans = vec![
+                    Card {
+                        id: "demo".into(),
+                        name: "示例订阅".into(),
+                        domain: "https://example.org/••••".into(),
+                        active: true,
+                        confirmed: "服务商已用 83.5 GB  /  总量 200 GB".into(),
+                        remains: "116.2 GB".into(),
+                        expiration: datetime(t + 86400 * 32, "%Y-%m-%d %H:%M"),
+                        checked: format!("服务商 · {}", datetime(t - 2000, "%m-%d %H:%M")),
+                        progress: "本机新增代理用量 312 MB".into(),
+                        fraction: 0.419,
+                        remaining_ratio: Some(0.581),
+                        can_check: true,
+                        ..Default::default()
+                    },
+                    Card {
+                        id: "demo-backup".into(),
+                        name: "备用订阅".into(),
+                        domain: "https://example.net/••••".into(),
+                        confirmed: "服务商已用 62.0 GB  /  总量 100 GB".into(),
+                        remains: "38.0 GB".into(),
+                        expiration: datetime(t + 86400 * 50, "%Y-%m-%d %H:%M"),
+                        checked: format!("服务商 · {}", datetime(t - 86400, "%m-%d %H:%M")),
+                        progress: "本机新增代理用量 0 B".into(),
+                        fraction: 0.62,
+                        remaining_ratio: Some(0.38),
+                        can_check: true,
+                        ..Default::default()
+                    },
+                ];
             }
             while state.points.len() > 300 {
                 state.points.pop_front();
