@@ -21,6 +21,24 @@ pub fn verge_dir() -> PathBuf {
     PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default())
         .join("io.github.clash-verge-rev.clash-verge-rev")
 }
+
+fn proxy_port(config: &str) -> Option<u16> {
+    // 只读顶层混合端口或 HTTP 端口，不能把节点端口、SOCKS 端口或控制器当作 HTTP 代理。
+    ["mixed-port:", "port:"].into_iter().find_map(|key| {
+        let raw = config.lines().find_map(|line| line.strip_prefix(key))?;
+        let value = serde_yaml_ng::from_str::<String>(raw.trim()).ok()?;
+        value.parse::<u16>().ok().filter(|&port| port != 0)
+    })
+}
+
+pub fn subscription_proxy_port() -> Option<u16> {
+    // 每次请求重新核对运行端口归属，避免内核退出后把订阅请求发给占用旧端口的其他程序。
+    let config = fs::read_to_string(verge_dir().join("clash-verge.yaml")).ok()?;
+    let port = proxy_port(&config)?;
+    let pid = crate::owners::Owners::loopback_listener(port)?;
+    is_mihomo_process(pid).then_some(port)
+}
+
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "kebab-case")]
 struct Config {
@@ -166,6 +184,9 @@ fn verified_pipe(name: &str) -> bool {
     if unsafe { GetNamedPipeServerProcessId(file.as_raw_handle(), &mut pid) } == 0 {
         return false;
     }
+    is_mihomo_process(pid)
+}
+fn is_mihomo_process(pid: u32) -> bool {
     let path = crate::etw::proc_path(pid);
     let exe = if path.is_empty() {
         crate::etw::process_list().remove(&pid).unwrap_or_default()
@@ -488,6 +509,19 @@ impl Tracker {
 mod tests {
     use super::*;
     use crate::model::sum;
+    #[test]
+    fn subscription_port_only_uses_http_capable_inbounds() {
+        assert_eq!(
+            proxy_port("port: 3128\nmixed-port: 8890 # active"),
+            Some(8890)
+        );
+        assert_eq!(proxy_port("mixed-port: 0\nport: '8008'"), Some(8008));
+        assert_eq!(
+            proxy_port("mixed-port: 65536\nsocks-port: 7891\n  port: 443"),
+            None
+        );
+        assert_eq!(proxy_port("external-controller: 127.0.0.1:9090"), None);
+    }
     fn snap(total: u64, n: u64) -> Snapshot {
         serde_json::from_value(serde_json::json!({"downloadTotal":total,"connections":[
             {"id":"a","chains":["Tokyo","自动选择"],"download":n,"metadata":{"host":"example.org","destinationPort":"443","network":"tcp"}},

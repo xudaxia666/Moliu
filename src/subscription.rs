@@ -122,18 +122,21 @@ fn fetch(url: &Url) -> Result<Quota, &'static str> {
     if url.scheme() != "https" || url.password().is_some() || !url.username().is_empty() {
         return Err("仅支持 HTTPS 订阅");
     }
-    request_headers(url)
+    // 手动与定时校准共用已验证的 Clash 出站，不可用时保留上次余额，不回退到直连。
+    let port =
+        crate::clash::subscription_proxy_port().ok_or("本机 Clash 代理不可用，已保留原数据")?;
+    request_headers(url, port)
 }
-fn request_headers(url: &Url) -> Result<Quota, &'static str> {
+fn request_headers(url: &Url, port: u16) -> Result<Quota, &'static str> {
+    let proxy = ureq::Proxy::new(format!("http://127.0.0.1:{port}"))
+        .map_err(|_| "本机 Clash 代理配置无效")?;
+    // 部分订阅只对兼容的客户端标识返回用量响应头，沿用实测通过的 Verge 标识。
     let agent = ureq::AgentBuilder::new()
         .try_proxy_from_env(false)
+        .proxy(proxy)
         .redirects(0)
         .timeout(Duration::from_secs(10))
-        .user_agent(concat!(
-            "Moliu/",
-            env!("CARGO_PKG_VERSION"),
-            " (subscription usage)"
-        ))
+        .user_agent("clash-verge/v2.6.0")
         .build();
     let res = agent.head(url.as_str()).call().map_err(|e| match e {
         ureq::Error::Status(405 | 501, _) => "服务商不支持 HEAD，已保留本机估算",
@@ -446,18 +449,26 @@ mod tests {
             ("302 Found", "Location: /nodes", None),
         ] {
             let server = TcpListener::bind("127.0.0.1:0").unwrap();
-            let url = Url::parse(&format!("http://{}/plan", server.local_addr().unwrap())).unwrap();
+            // 虚拟目标与测试代理分开，只有显式走代理才会命中下面的监听器。
+            let port = server.local_addr().unwrap().port();
+            let url = Url::parse("http://subscription.invalid/plan").unwrap();
             assert!(fetch(&url).is_err());
             let handle = std::thread::spawn(move || {
                 let (mut client, _) = server.accept().unwrap();
                 let mut reader = BufReader::new(&mut client);
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
-                assert!(line.starts_with("HEAD /plan "));
+                assert!(line.starts_with("HEAD http://subscription.invalid/plan "));
+                let mut ua = String::new();
                 loop {
                     line.clear();
                     if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
                         break;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("user-agent")
+                    {
+                        ua = value.trim().to_owned();
                     }
                 }
                 write!(
@@ -469,8 +480,12 @@ mod tests {
                 server.set_nonblocking(true).unwrap();
                 std::thread::sleep(Duration::from_millis(60));
                 assert!(server.accept().is_err());
+                assert_eq!(ua, "clash-verge/v2.6.0");
             });
-            assert_eq!(request_headers(&url).ok().and_then(|q| q.used()), expected);
+            assert_eq!(
+                request_headers(&url, port).ok().and_then(|q| q.used()),
+                expected
+            );
             handle.join().unwrap();
         }
     }

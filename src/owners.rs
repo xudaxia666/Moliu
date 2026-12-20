@@ -16,6 +16,14 @@ struct Socket {
     port: u16,
     udp: bool,
 }
+
+#[derive(Clone, Copy)]
+enum Table {
+    TcpConnections,
+    TcpListeners,
+    Udp,
+}
+
 #[derive(Default)]
 pub struct Owners {
     sockets: HashMap<Socket, Option<u32>>,
@@ -42,17 +50,29 @@ impl Owners {
             })
             .or_insert(Some(pid));
     }
-    fn load(&mut self, udp: bool, v6: bool) {
+    fn load(&mut self, table: Table, v6: bool) {
+        let udp = matches!(table, Table::Udp);
         let af = if v6 { AF_INET6 } else { AF_INET } as u32;
         let mut size = 32768;
         for _ in 0..3 {
             let mut buf = vec![0u32; (size as usize).div_ceil(4)];
             let ptr = buf.as_mut_ptr().cast();
             let code = unsafe {
-                if udp {
-                    GetExtendedUdpTable(ptr, &mut size, 0, af, UDP_TABLE_OWNER_PID, 0)
-                } else {
-                    GetExtendedTcpTable(ptr, &mut size, 0, af, TCP_TABLE_OWNER_PID_CONNECTIONS, 0)
+                match table {
+                    Table::Udp => {
+                        GetExtendedUdpTable(ptr, &mut size, 0, af, UDP_TABLE_OWNER_PID, 0)
+                    }
+                    Table::TcpConnections => GetExtendedTcpTable(
+                        ptr,
+                        &mut size,
+                        0,
+                        af,
+                        TCP_TABLE_OWNER_PID_CONNECTIONS,
+                        0,
+                    ),
+                    Table::TcpListeners => {
+                        GetExtendedTcpTable(ptr, &mut size, 0, af, TCP_TABLE_OWNER_PID_LISTENER, 0)
+                    }
                 }
             };
             if code == ERROR_INSUFFICIENT_BUFFER {
@@ -115,12 +135,31 @@ impl Owners {
             local: crate::etw::local_addresses(),
             ..Default::default()
         };
-        for udp in [false, true] {
+        for table in [Table::TcpConnections, Table::Udp] {
             for v6 in [false, true] {
-                result.load(udp, v6);
+                result.load(table, v6);
             }
         }
         result
+    }
+    pub fn loopback_listener(port: u16) -> Option<u32> {
+        // 只在校准时查询监听表。Clash 开放局域网时，回环地址可能由通配监听提供。
+        let mut owners = Self::default();
+        owners.load(Table::TcpListeners, false);
+        owners.load(Table::TcpListeners, true);
+        let mut pid = None;
+        for (endpoint, owner) in owners.sockets {
+            if endpoint.port == port
+                && (endpoint.ip == Ipv4Addr::LOCALHOST || endpoint.ip.is_unspecified())
+            {
+                let current = owner?;
+                if pid.is_some_and(|previous| previous != current) {
+                    return None;
+                }
+                pid = Some(current);
+            }
+        }
+        pid
     }
     fn owner(&self, key: Socket) -> Option<u32> {
         if !key.ip.is_loopback() && !self.local.contains(&key.ip) {
