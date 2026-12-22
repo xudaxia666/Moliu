@@ -1,7 +1,7 @@
 use crate::{
     clash::{self, Monitor},
     data::{self, Query, Report, Settings},
-    etw::Capture,
+    etw::{Capture, Launch},
     model::*,
     subscription::{Card, Subscriptions},
 };
@@ -19,6 +19,9 @@ pub struct State {
     pub t: i64,
     pub online: bool,
     pub system: bool,
+    pub system_pending: bool,
+    pub system_auto: bool,
+    pub system_note: String,
     pub status: String,
     pub transport: String,
     pub sys_status: String,
@@ -44,6 +47,8 @@ pub enum Command {
     Calibrate(String),
     Reload,
     Authorize,
+    AuthorizeOnce,
+    Revoke,
     Clear,
     Stop,
 }
@@ -238,11 +243,22 @@ fn run(preview: bool, rx: mpsc::Receiver<Command>, publish: &dyn Fn(State)) -> R
                             warned_budget = false;
                             Ok("设置已保存")
                         }
-                        Command::Authorize => {
-                            if let Some(c) = capture.as_mut() {
-                                c.elevate();
+                        Command::Authorize | Command::AuthorizeOnce | Command::Revoke => {
+                            let Some(c) = capture.as_mut() else {
+                                return Ok("演示模式不修改系统授权");
+                            };
+                            if c.pending() {
+                                return Ok("正在处理系统采集");
                             }
-                            Ok("请在 Windows 提示中授权系统采集")
+                            match cmd {
+                                Command::Revoke if c.automatic => c.revoke(),
+                                Command::Authorize if !c.live => c.connect(Launch::Enable),
+                                Command::AuthorizeOnce if !c.live => c.connect(Launch::Once),
+                                _ => return Ok("采集状态已变化"),
+                            }
+                            state.system_pending = c.pending();
+                            state.sys_status = c.status.clone();
+                            Ok("请在 Windows 提示中确认")
                         }
                         Command::Calibrate(id) => {
                             if preview {
@@ -324,6 +340,9 @@ fn run(preview: bool, rx: mpsc::Receiver<Command>, publish: &dyn Fn(State)) -> R
                 };
                 let (mut outside, extra) = cap.sample(t, monitor.tun(), &frame.sources);
                 state.system = cap.live;
+                state.system_pending = cap.pending();
+                state.system_auto = cap.automatic;
+                state.system_note = cap.note.clone();
                 state.sys_status = cap.status.clone();
                 state.active = frame.connections + extra;
                 let mut rows = frame.flows;

@@ -27,6 +27,9 @@ export component Desktop inherits Window {
     in property <bool> preview;
     in property <bool> online;
     in property <bool> system-on;
+    in property <bool> system-pending:true;
+    in property <bool> system-auto;
+    in property <string> system-note;
     in property <string> status:"正在连接";
     in property <string> sys-status:"正在检测";
     in property <string> transport;
@@ -82,6 +85,8 @@ export component Desktop inherits Window {
     callback pick(string);
     callback calibrate(string);
     callback authorize();
+    callback authorize-once();
+    callback revoke();
     callback save();
     callback clear-data();
     callback reconnect();
@@ -219,14 +224,14 @@ export component Desktop inherits Window {
                 Act {label:"查询";clicked=>{root.reset-query();}}
             }
             if root.warning!="": T {height:31px;color:Theme.red;text:root.warning;}
-            if !root.system-on && root.page<4: Rectangle {
+            if !root.system-on && !root.system-pending && root.page<4: Rectangle {
                 height:44px;
                 Rectangle {
                     height:38px;y:0px;background:#fff3dd;border-radius:7px;
                     HorizontalLayout {padding-left:12px;padding-right:7px;spacing:9px;
                         Glyph {text:"\u{e72e}";color:Theme.amber;font-size:16px;}
-                        T {text:"系统采集尚未开启，无法统计未经过 Clash 的流量";font-size:Theme.secondary;color:#80430b;min-width:0px;}
-                        Act {plain:true;label:"授权系统采集";clicked=>{root.authorize();}}
+                        T {text:"未开启系统采集，无法统计未经过 Clash 的流量。授权后随墨流自动启动。";font-size:Theme.secondary;color:#80430b;min-width:0px;}
+                        Act {plain:true;label:"授权并自动采集";clicked=>{root.authorize();}}
                     }
                 }
             }
@@ -384,10 +389,12 @@ export component Desktop inherits Window {
             }
             if root.page==5: Settings {
                 online:root.online;system-on:root.system-on;status:root.status;transport:root.transport;sys-status:root.sys-status;
+                system-pending:root.system-pending;system-auto:root.system-auto;system-note:root.system-note;
                 river:root.river;monthly:root.monthly;form-notice:root.form-notice;font-px<=>root.font-px;
                 auto-launch<=>root.auto-launch;keep-tray<=>root.keep-tray;auto-check<=>root.auto-check;
                 budget<=>root.budget;spike<=>root.spike;watch<=>root.watch;retention<=>root.retention;confirming<=>root.confirming;
                 reconnect=>{root.reconnect();} authorize=>{root.authorize();}
+                authorize-once=>{root.authorize-once();} revoke=>{root.revoke();}
                 clear-data=>{root.clear-data();} save=>{root.save();}
             }
         }

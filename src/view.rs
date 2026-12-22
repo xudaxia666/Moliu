@@ -350,6 +350,9 @@ impl View {
     fn show(&mut self, ui: &Desktop, state: &State, force: bool) {
         ui.set_online(state.online);
         ui.set_system_on(state.system);
+        ui.set_system_pending(state.system_pending);
+        ui.set_system_auto(state.system_auto);
+        ui.set_system_note(state.system_note.clone().into());
         ui.set_status(state.status.clone().into());
         ui.set_sys_status(state.sys_status.clone().into());
         ui.set_transport(state.transport.clone().into());
@@ -680,6 +683,14 @@ pub fn run(preview: bool, hidden: bool, screens: bool) -> Result<()> {
     ui.on_authorize(move || {
         let _ = c.send(Command::Authorize);
     });
+    let c = tx.clone();
+    ui.on_authorize_once(move || {
+        let _ = c.send(Command::AuthorizeOnce);
+    });
+    let c = tx.clone();
+    ui.on_revoke(move || {
+        let _ = c.send(Command::Revoke);
+    });
     let weak = ui.as_weak();
     ui.on_save(move || {
         if let Some(ui) = weak.upgrade() {
@@ -823,10 +834,24 @@ fn inspect(ui: &Desktop) -> Result<Timer> {
             return;
         }
         // 只在隔离截图中覆盖展示状态，验证未授权、空订阅不会压住操作入口。
-        if step == 33 || step == 34 {
+        if matches!(step, 33 | 34 | 54 | 55) {
             ui.set_system_on(false);
-            ui.set_sys_status("等待 Windows 授权".into());
+            ui.set_system_pending(step == 55);
+            ui.set_sys_status(
+                if step == 55 {
+                    "等待 Windows 授权"
+                } else {
+                    "需授权系统采集"
+                }
+                .into(),
+            );
             ui.set_current_plan(PlanInfo::default());
+        }
+        if step == 56 {
+            ui.set_system_auto(true);
+            ui.set_system_on(true);
+            ui.set_system_pending(false);
+            ui.set_sys_status("系统采集中".into());
         }
         // 同一窗口连续渲染短值、长值与换单位的极端情况，便于检查四项指标是否横跳。
         if (36..=38).contains(&step) {
@@ -943,6 +968,8 @@ fn inspect(ui: &Desktop) -> Result<Timer> {
             50 => pointer(319., 301., true),
             51 => ui.invoke_save(),
             52 => ui.invoke_navigate(0),
+            53 => ui.invoke_navigate(5),
+            54 | 55 => {}
             _ => {
                 let _ = slint::quit_event_loop();
             }

@@ -1,6 +1,7 @@
 //! Windows TCP/IP 事件只含地址、PID 和字节数，无需抓取报文或安装驱动。
 use crate::{
     clash::LocalKey,
+    etw_task::Task,
     model::{Bytes, Flow, Route, process_name},
 };
 use anyhow::{Result, anyhow, bail, ensure};
@@ -12,7 +13,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     os::windows::{
         fs::OpenOptionsExt,
-        io::{AsRawHandle, FromRawHandle},
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     ptr::{null, null_mut},
     sync::{Arc, Mutex, mpsc},
@@ -165,7 +166,9 @@ impl Session {
         // 独立实时会话，与 Windows 诊断工具并存。仅停止由本进程成功创建的句柄。
         let code = unsafe { StartTraceW(&mut control, name.as_ptr(), &mut props().base) };
         if code == ERROR_ACCESS_DENIED || code == ERROR_PRIVILEGE_NOT_HELD {
-            bail!("需授权系统采集");
+            return Err(
+                anyhow!(std::io::Error::from_raw_os_error(code as i32)).context("需授权系统采集")
+            );
         }
         ensure!(code == 0, "系统采集启动失败 ({code})");
         let bucket = Arc::new(Bucket::default());
@@ -211,7 +214,7 @@ impl Session {
         Ok(Batch {
             items: map.into_iter().collect(),
             lost: p.base.EventsLost.saturating_add(p.base.RealTimeBuffersLost),
-            error: String::new(),
+            ..Default::default()
         })
     }
 }
@@ -237,6 +240,9 @@ struct Batch {
     items: Vec<(Packet, (u64, u64))>,
     lost: u32,
     error: String,
+    // 只随第一次成功采样回传。任务写入失败时，本次手动会话仍可继续统计。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    registration: Option<Result<(), String>>,
 }
 
 pub fn proc_path(pid: u32) -> String {
@@ -425,14 +431,36 @@ fn map_packet(
 fn channel(pid: u32) -> String {
     format!(r"\\.\pipe\Moliu.Traffic.{pid}")
 }
-/// 提权进程只做 ETW，不能读取订阅、写入数据库或操作 Clash。父进程退出时管道断开并释放会话。
-pub fn helper(pid: u32) -> Result<()> {
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Launch {
+    Restore,
+    Enable,
+    Once,
+}
+
+fn check_source(pid: u32) -> Result<()> {
     ensure!(
         std::env::current_exe()?
             .to_string_lossy()
             .eq_ignore_ascii_case(&proc_path(pid)),
         "启动来源无效"
     );
+    Ok(())
+}
+
+pub fn remove(pid: u32) -> Result<()> {
+    check_source(pid)?;
+    Task::current()?.remove(pid)
+}
+
+/// 提权进程只做 ETW，不能读取订阅、写入数据库或操作 Clash。父进程退出时管道断开并释放会话。
+pub fn helper(pid: u32, launch: Launch) -> Result<()> {
+    if launch == Launch::Restore {
+        Task::current()?.check_client(pid)?;
+    } else {
+        check_source(pid)?;
+    }
     let handle = unsafe {
         CreateNamedPipeW(
             wide(&channel(pid)).as_ptr(),
@@ -467,15 +495,29 @@ pub fn helper(pid: u32) -> Result<()> {
         "管道状态异常"
     );
     let session = Session::start();
+    let mut first = true;
     loop {
         let result = match &session {
             Ok(s) => s.drain(),
             Err(e) => Err(anyhow!(e.to_string())),
         };
-        let packet = result.unwrap_or_else(|e| Batch {
+        let mut packet = result.unwrap_or_else(|e| Batch {
             error: e.to_string(),
             ..Default::default()
         });
+        if first && packet.error.is_empty() {
+            // 仅在主程序已接入、首次 ETW 查询成功后保存本次明确授权，静默恢复不写任务。
+            packet.registration = match launch {
+                Launch::Enable => Some(
+                    Task::current()
+                        .and_then(|t| t.install(pid))
+                        .map_err(|e| e.to_string()),
+                ),
+                Launch::Restore => Some(Ok(())),
+                Launch::Once => None,
+            };
+            first = false;
+        }
         let mut line = serde_json::to_vec(&packet)?;
         line.push(b'\n');
         if file.write_all(&line).is_err() || !packet.error.is_empty() {
@@ -485,10 +527,9 @@ pub fn helper(pid: u32) -> Result<()> {
     }
     Ok(())
 }
-fn bridge(tx: &mpsc::SyncSender<Batch>) -> Result<()> {
-    let pid = std::process::id();
+fn prompt(action: &str) -> Result<OwnedHandle> {
     let path = wide(&std::env::current_exe()?.to_string_lossy());
-    let params = wide(&format!("--etw {pid}"));
+    let params = wide(&format!("{action} {}", std::process::id()));
     let mut launch = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
@@ -501,10 +542,26 @@ fn bridge(tx: &mpsc::SyncSender<Batch>) -> Result<()> {
         unsafe { ShellExecuteExW(&mut launch) } != 0 && !launch.hProcess.is_null(),
         "未授予系统采集权限"
     );
-    let worker = unsafe { GetProcessId(launch.hProcess) };
-    unsafe {
-        CloseHandle(launch.hProcess);
-    }
+    Ok(unsafe { OwnedHandle::from_raw_handle(launch.hProcess) })
+}
+
+enum Collector {
+    Scheduled(Task),
+    Manual(OwnedHandle),
+}
+
+fn bridge(tx: &mpsc::SyncSender<Batch>, launch: Launch) -> Result<()> {
+    let pid = std::process::id();
+    // 自动路径只能运行已授权的固定任务。任务缺失、被禁用、超时等都不能隐式发起 UAC。
+    let worker = match launch {
+        Launch::Restore => {
+            let task = Task::current()?;
+            task.run()?;
+            Collector::Scheduled(task)
+        }
+        Launch::Enable => Collector::Manual(prompt("--etw-enable")?),
+        Launch::Once => Collector::Manual(prompt("--etw")?),
+    };
     let deadline = Instant::now() + Duration::from_secs(15);
     let file = loop {
         if let Ok(f) = OpenOptions::new()
@@ -514,14 +571,24 @@ fn bridge(tx: &mpsc::SyncSender<Batch>) -> Result<()> {
         {
             break f;
         }
+        if let Collector::Manual(handle) = &worker {
+            ensure!(
+                unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) } == WAIT_TIMEOUT,
+                "授权采集进程已退出"
+            );
+        }
         ensure!(Instant::now() < deadline, "授权采集进程未就绪");
         thread::sleep(Duration::from_millis(100));
     };
     let mut peer = 0;
     ensure!(
         unsafe { GetNamedPipeServerProcessId(file.as_raw_handle(), &mut peer) } != 0
-            && peer == worker
-            && worker != 0,
+            && peer != 0
+            && match worker {
+                Collector::Scheduled(task) => task.is_collector(peer),
+                Collector::Manual(handle) =>
+                    peer == unsafe { GetProcessId(handle.as_raw_handle()) },
+            },
         "采集端身份不匹配"
     );
     let mut reader = BufReader::new(file);
@@ -543,11 +610,29 @@ fn bridge(tx: &mpsc::SyncSender<Batch>) -> Result<()> {
     }
 }
 
+enum Removal {
+    Approved,
+    Removed,
+    CleanupPending,
+    Failed,
+}
+
+fn needs_permission(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .and_then(|e| e.raw_os_error())
+        .is_some_and(|code| matches!(code as u32, ERROR_ACCESS_DENIED | ERROR_PRIVILEGE_NOT_HELD))
+}
+
+#[derive(Default)]
 pub struct Capture {
     session: Option<Session>,
     remote: Option<mpsc::Receiver<Batch>>,
+    removal: Option<mpsc::Receiver<Removal>>,
     pub status: String,
     pub live: bool,
+    pub automatic: bool,
+    pub note: String,
     nets: Interfaces,
     prev: HashMap<u32, String>,
     paths: HashMap<u32, (String, String)>,
@@ -558,42 +643,120 @@ pub struct Capture {
 }
 impl Capture {
     pub fn start() -> Self {
-        let session = Session::start();
+        Self::start_with(Session::start(), Self::connect)
+    }
+    fn start_with(session: Result<Session>, connect: impl FnOnce(&mut Self, Launch)) -> Self {
+        let restore = session.as_ref().is_err_and(needs_permission);
         let status = match &session {
             Ok(_) => "系统采集中".into(),
             Err(e) => e.to_string(),
         };
-        Self {
+        let mut capture = Self {
             live: session.is_ok(),
             session: session.ok(),
-            remote: None,
             status,
-            nets: Interfaces::default(),
-            prev: HashMap::new(),
-            paths: HashMap::new(),
-            refresh: 0,
-            device: None,
-            seen: HashMap::new(),
-            last_message: 0,
+            ..Default::default()
+        };
+        if restore {
+            connect(&mut capture, Launch::Restore);
         }
+        capture
     }
-    pub fn elevate(&mut self) {
-        if self.live || self.remote.is_some() {
+    pub fn pending(&self) -> bool {
+        self.removal.is_some() || (!self.live && self.remote.is_some())
+    }
+    pub fn connect(&mut self, launch: Launch) {
+        if self.live || self.pending() {
             return;
         }
-        self.status = "等待 Windows 授权".into();
+        self.note.clear();
+        self.status = match launch {
+            Launch::Restore => "正在恢复采集",
+            Launch::Enable | Launch::Once => "等待 Windows 授权",
+        }
+        .into();
         let (tx, rx) = mpsc::sync_channel(4);
         self.remote = Some(rx);
         thread::spawn(move || {
-            if let Err(e) = bridge(&tx) {
+            if let Err(e) = bridge(&tx, launch) {
+                // 禁用、升级或连接失败不等于授权已删除，保留设置中的撤销入口。
+                let registered = launch == Launch::Restore
+                    && Task::current()
+                        .and_then(|task| task.is_registered())
+                        .unwrap_or(false);
                 let _ = tx.send(Batch {
                     error: e.to_string(),
+                    registration: registered.then_some(Ok(())),
                     ..Default::default()
                 });
             }
         });
     }
+    pub fn revoke(&mut self) {
+        if !self.automatic || self.pending() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.removal = Some(rx);
+        self.note = "请在 Windows 提示中确认撤销自动采集。".into();
+        thread::spawn(move || {
+            let Ok(child) = prompt("--etw-remove") else {
+                return;
+            };
+            let _ = tx.send(Removal::Approved);
+            let mut code = 1;
+            let ok = unsafe {
+                WaitForSingleObject(child.as_raw_handle(), 15000) == WAIT_OBJECT_0
+                    && GetExitCodeProcess(child.as_raw_handle(), &mut code) != 0
+                    && code == 0
+            };
+            let result = if ok {
+                Removal::Removed
+            } else if matches!(
+                Task::current().and_then(|task| task.is_registered()),
+                Ok(false)
+            ) {
+                Removal::CleanupPending
+            } else {
+                Removal::Failed
+            };
+            let _ = tx.send(result);
+        });
+    }
+    fn poll_removal(&mut self) {
+        while let Some(rx) = &self.removal {
+            match rx.try_recv() {
+                Ok(Removal::Approved) => {
+                    // 确认后才断开旧通道，使受保护副本有机会正常退出，旧批次不能再写回。
+                    self.remote = None;
+                    self.live = false;
+                    self.status = "正在撤销授权".into();
+                }
+                Ok(outcome) => {
+                    self.removal = None;
+                    self.automatic = matches!(outcome, Removal::Failed);
+                    self.note.clear();
+                    self.status = match outcome {
+                        Removal::Removed => "已撤销自动采集",
+                        Removal::CleanupPending => {
+                            self.note = "已撤销自动采集，采集副本可能仍被占用。".into();
+                            "已撤销自动采集"
+                        }
+                        Removal::Failed => "撤销未完成，请检查任务",
+                        Removal::Approved => unreachable!(),
+                    }
+                    .into();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.removal = None;
+                    self.note = "未确认撤销，自动采集授权已保留。".into();
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+            }
+        }
+    }
     fn read(&mut self, t: i64) -> Result<Vec<Batch>> {
+        self.poll_removal();
         if let Some(s) = &self.session {
             return Ok(vec![s.drain()?]);
         }
@@ -601,8 +764,16 @@ impl Capture {
         if let Some(rx) = &self.remote {
             loop {
                 match rx.try_recv() {
-                    Ok(b) if !b.error.is_empty() => bail!("{}", b.error),
-                    Ok(b) => {
+                    Ok(mut b) => {
+                        if let Some(saved) = b.registration.take() {
+                            self.automatic = saved.is_ok();
+                            if let Err(e) = saved {
+                                self.note = format!("仅本次采集，自动授权未保存 · {e}");
+                            }
+                        }
+                        if !b.error.is_empty() {
+                            bail!("{}", b.error);
+                        }
                         self.last_message = t;
                         batches.push(b);
                     }
@@ -661,6 +832,8 @@ impl Capture {
                 "网卡信息暂不可用".into()
             } else if b.lost > 0 {
                 format!("系统丢失 {} 事件", b.lost)
+            } else if !self.note.is_empty() && !self.automatic {
+                "仅本次采集".into()
             } else {
                 "系统采集中".into()
             };
@@ -686,6 +859,90 @@ impl Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn startup_only_restores_for_permission_errors_and_never_prompts() {
+        for code in [ERROR_ACCESS_DENIED, ERROR_PRIVILEGE_NOT_HELD] {
+            let denied =
+                anyhow!(std::io::Error::from_raw_os_error(code as i32)).context("需授权系统采集");
+            let (tx, rx) = mpsc::channel();
+            let mut cap = Capture::start_with(Err(denied), |cap, launch| {
+                assert_eq!(launch, Launch::Restore);
+                cap.remote = Some(rx);
+            });
+            assert!(cap.pending() && !cap.live);
+            cap.connect(Launch::Enable);
+            tx.send(Batch {
+                error: "需授权系统采集".into(),
+                ..Default::default()
+            })
+            .unwrap();
+            cap.sample(1, None, &HashSet::new());
+            assert!(!cap.pending() && !cap.live && !cap.automatic);
+            assert_eq!(cap.status, "需授权系统采集");
+        }
+        let cap = Capture::start_with(Err(anyhow!("ETW 资源不足")), |_, _| panic!());
+        assert_eq!(cap.status, "ETW 资源不足");
+    }
+
+    #[test]
+    fn first_packet_separates_live_session_from_persistent_authorization() {
+        for saved in [None, Some(Ok(())), Some(Err("计划任务不可用".to_string()))] {
+            let (tx, rx) = mpsc::channel();
+            let mut cap = Capture {
+                remote: Some(rx),
+                ..Default::default()
+            };
+            cap.sample(1, None, &HashSet::new());
+            assert!(cap.pending() && !cap.live && !cap.automatic);
+            let packet = Batch {
+                registration: saved.clone(),
+                ..Default::default()
+            };
+            tx.send(serde_json::from_slice(&serde_json::to_vec(&packet).unwrap()).unwrap())
+                .unwrap();
+            cap.sample(2, None, &HashSet::new());
+            assert!(cap.live && !cap.pending());
+            assert_eq!(cap.automatic, saved == Some(Ok(())));
+            assert_eq!(
+                cap.note.contains("仅本次"),
+                saved.is_some_and(|r| r.is_err())
+            );
+            drop(tx);
+            cap.sample(3, None, &HashSet::new());
+            assert!(!cap.live && !cap.pending());
+        }
+    }
+
+    #[test]
+    fn revoke_cancellation_preserves_live_session_and_approval_discards_stale_packets() {
+        let (tx, rx) = mpsc::channel();
+        let (cancel, removal) = mpsc::channel();
+        let mut cap = Capture {
+            automatic: true,
+            live: true,
+            remote: Some(rx),
+            removal: Some(removal),
+            ..Default::default()
+        };
+        drop(cancel);
+        cap.sample(1, None, &HashSet::new());
+        assert!(cap.automatic && cap.live && !cap.pending());
+        let (remove, removal) = mpsc::channel();
+        cap.removal = Some(removal);
+        tx.send(Batch {
+            registration: Some(Ok(())),
+            ..Default::default()
+        })
+        .unwrap();
+        remove.send(Removal::Approved).unwrap();
+        cap.sample(2, None, &HashSet::new());
+        assert!(!cap.live && cap.pending() && cap.remote.is_none());
+        remove.send(Removal::Removed).unwrap();
+        cap.sample(3, None, &HashSet::new());
+        assert!(!cap.automatic && !cap.pending() && !cap.live);
+        assert!(tx.send(Batch::default()).is_err());
+    }
+
     #[test]
     fn etw_local_remote_and_clash_exclusion() {
         let data = [

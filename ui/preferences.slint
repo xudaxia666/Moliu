@@ -171,6 +171,9 @@ component FontPicker inherits Rectangle {
 export component Settings inherits Rectangle {
     in property <bool> online;
     in property <bool> system-on;
+    in property <bool> system-pending;
+    in property <bool> system-auto;
+    in property <string> system-note;
     in property <string> status;
     in property <string> transport;
     in property <string> sys-status;
@@ -188,6 +191,8 @@ export component Settings inherits Rectangle {
     in-out property <string> retention;
     callback reconnect();
     callback authorize();
+    callback authorize-once();
+    callback revoke();
     callback save();
     callback clear-data();
     private property <bool> narrow:root.width<1120px;
@@ -213,12 +218,17 @@ export component Settings inherits Rectangle {
                             Act {label:"重新连接";clicked=>{root.reconnect();}}
                         }
                         HorizontalLayout {
-                            height:root.compact ? 34px : 38px;spacing:10px;
+                            height:root.compact ? 34px : 38px;spacing:root.small ? 6px : 10px;
                             Dot {tone:root.system-on ? Theme.tint(2) : Theme.tint(3);}
-                            T {text:"Windows 系统流量   ·   "+root.sys-status;horizontal-stretch:1;min-width:0px;}
-                            if !root.system-on: Act {label:"授权系统采集";clicked=>{root.authorize();}}
+                            T {text:((root.system-on || !root.small) ? "Windows 系统流量  ·  " : "")+root.sys-status;horizontal-stretch:1;min-width:0px;}
+                            if !root.system-on && !root.system-pending && !root.system-auto: Act {plain:true;size:Theme.secondary;label:"仅本次";clicked=>{root.authorize-once();}}
+                            if !root.system-on && !root.system-pending: Act {size:Theme.secondary;label:"授权并自动采集";clicked=>{root.authorize();}}
+                            if root.system-auto: Act {enabled:!root.system-pending;size:Theme.secondary;label:"撤销授权";clicked=>{root.revoke();}}
                         }
-                        Muted {text:"通过 Windows ETW 采集 TCP / UDP 字节数。授权仅用于独立采集进程，退出后自动停止。";
+                        Muted {text:root.system-note!="" ? root.system-note : root.system-auto ?
+                            "已授权自动采集。启动墨流时按需运行 Windows 采集任务，退出墨流后停止。" :
+                            root.system-on ? "通过 Windows ETW 采集 TCP / UDP 字节数，退出墨流后停止。" :
+                            "自动采集只需确认一次。Windows 计划任务随墨流启动和退出，仅采集 TCP / UDP 流量。";
                             wrap:word-wrap;height:root.compact ? 39px : 43px;font-size:root.narrow ? Theme.compact : Theme.secondary;}
                         Rule {}
                         Heading {symbol:"\u{e9e9}";label:"常规";size:Theme.heading;height:root.compact ? 26px : 40px;}
