@@ -2444,12 +2444,13 @@ dependencies = [
 
 [[package]]
 name = "moliu"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chrono",
  "embed-resource",
  "image",
+ "moliu-collector",
  "named_pipe",
  "raw-window-handle",
  "rusqlite",
@@ -2465,6 +2466,18 @@ dependencies = [
  "windows",
  "windows-sys 0.61.2",
  "winreg",
+]
+
+[[package]]
+name = "moliu-collector"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

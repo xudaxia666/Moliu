@@ -1,91 +1,22 @@
 //! 当前登录用户按需调用的 ETW 采集任务。只有用户确认的安装/撤销进程能改动任务。
-use crate::etw::proc_path;
 use anyhow::{Context, Result, ensure};
-use sha2::{Digest, Sha256};
+use moliu_collector::{Installation, package};
 use std::{
-    fs::{self, File, OpenOptions},
-    io::{self, ErrorKind},
-    os::windows::{
-        fs::{MetadataExt, OpenOptionsExt},
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    },
-    path::{Path, PathBuf},
-    ptr::null_mut,
+    fs::{self, File},
+    io::{self, ErrorKind, Write},
     thread,
     time::Duration,
 };
 use windows::{
     Win32::System::{Com::*, TaskScheduler::*, Variant::VARIANT},
-    core::{BSTR, Interface, PWSTR},
-};
-use windows_sys::Win32::{
-    Foundation::LocalFree,
-    Security::{Authorization::ConvertSidToStringSidW, *},
-    Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_SHARE_READ, GetDriveTypeW},
-    System::{
-        RemoteDesktop::ProcessIdToSessionId,
-        Threading::{OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION},
-    },
-    UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath},
+    core::{BSTR, Interface},
 };
 
 const ARGUMENTS: &str = "--etw-auto $(Arg0)";
+const COLLECTOR: &[u8] = include_bytes!(env!("MOLIU_COLLECTOR"));
 
-fn user_sid(pid: u32) -> Result<String> {
-    // 不依赖用户名、环境变量或命令行提供的身份。UAC 换账号时不能给另一个账号留下任务。
-    unsafe {
-        let raw = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        ensure!(!raw.is_null(), "无法确认进程身份");
-        let process = OwnedHandle::from_raw_handle(raw);
-        let mut raw = null_mut();
-        ensure!(
-            OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY, &mut raw) != 0,
-            "无法读取进程令牌"
-        );
-        let token = OwnedHandle::from_raw_handle(raw);
-        let mut data = [0usize;
-            (size_of::<TOKEN_USER>() + SECURITY_MAX_SID_SIZE as usize).div_ceil(size_of::<usize>())];
-        let mut size = 0;
-        ensure!(
-            GetTokenInformation(
-                token.as_raw_handle(),
-                TokenUser,
-                data.as_mut_ptr().cast(),
-                size_of_val(&data) as u32,
-                &mut size
-            ) != 0,
-            "无法确认登录用户"
-        );
-        let user = &*data.as_ptr().cast::<TOKEN_USER>();
-        let mut text = null_mut();
-        ensure!(
-            ConvertSidToStringSidW(user.User.Sid, &mut text) != 0,
-            "用户标识无效"
-        );
-        let sid = PWSTR(text).to_string();
-        LocalFree(text.cast());
-        Ok(sid?)
-    }
-}
-
-fn program_files() -> Result<PathBuf> {
-    // 使用系统已知目录，不能把可被普通用户重写的便携版路径保存为高权限操作。
-    unsafe {
-        let mut path = null_mut();
-        ensure!(
-            SHGetKnownFolderPath(&FOLDERID_ProgramFiles, 0, null_mut(), &mut path) >= 0,
-            "无法获取程序安装目录"
-        );
-        let value = PWSTR(path).to_string();
-        CoTaskMemFree(Some(path.cast()));
-        Ok(PathBuf::from(value?))
-    }
-}
-
-fn digest(path: &Path) -> Result<[u8; 32]> {
-    let mut hash = Sha256::new();
-    io::copy(&mut File::open(path)?, &mut hash)?;
-    Ok(hash.finalize().into())
+pub fn package_info() -> Result<String> {
+    package::package_info(COLLECTOR)
 }
 
 // 所有调度器调用都在独立工作线程完成。先释放 COM 接口，再退出该线程的 COM 环境。
@@ -119,61 +50,32 @@ fn scheduler<T>(operation: impl FnOnce(&ITaskFolder) -> Result<T>) -> Result<T> 
 }
 
 pub struct Task {
-    sid: String,
     name: BSTR,
-    collector: PathBuf,
+    target: Installation,
 }
 
 impl Task {
     pub fn current() -> Result<Self> {
-        let sid = user_sid(std::process::id())?;
-        let name = format!("Moliu.ETW.{sid}");
-        let collector = program_files()?.join(&name).join("Collector.exe");
+        let target = Installation::current()?;
+        let name = format!("Moliu.ETW.{}", target.sid);
         Ok(Self {
-            sid,
             name: name.as_str().into(),
-            collector,
+            target,
         })
     }
 
-    fn check_user(&self, pid: u32) -> Result<()> {
-        let mut own = 0;
-        let mut other = 0;
-        ensure!(
-            unsafe {
-                ProcessIdToSessionId(std::process::id(), &mut own) != 0
-                    && ProcessIdToSessionId(pid, &mut other) != 0
-            } && own == other
-                && user_sid(pid)? == self.sid,
-            "仅支持当前登录用户"
-        );
-        Ok(())
-    }
-
-    pub fn check_client(&self, pid: u32) -> Result<()> {
-        self.check_user(pid)?;
-        let path = proc_path(pid);
-        // 只有与授权副本相同的本机程序能接收系统统计，拒绝网络路径和任意 PID。
-        ensure!(
-            self.is_collector(std::process::id())
-                && path.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-                && path.as_bytes().get(1..3) == Some(b":\\")
-                && unsafe { GetDriveTypeW(crate::etw::wide(&path[..3]).as_ptr()) } == 3
-                && digest(Path::new(&path))? == digest(&self.collector)?,
-            "主程序版本不匹配"
-        );
-        Ok(())
-    }
-
     pub fn is_collector(&self, pid: u32) -> bool {
-        self.collector
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&proc_path(pid))
+        self.target.is_collector(pid)
+    }
+
+    fn expected_image() -> Result<Vec<u8>> {
+        package::expected_image(COLLECTOR, &std::env::current_exe()?)
     }
 
     fn xml(&self) -> String {
-        let sid = &self.sid;
+        let sid = &self.target.sid;
         let path = self
+            .target
             .collector
             .to_string_lossy()
             .replace('&', "&amp;")
@@ -222,7 +124,7 @@ impl Task {
             action.Arguments(&mut args)?;
             ensure!(
                 path.to_string()
-                    .eq_ignore_ascii_case(&self.collector.to_string_lossy())
+                    .eq_ignore_ascii_case(&self.target.collector.to_string_lossy())
                     && args == ARGUMENTS,
                 "采集任务操作不符"
             );
@@ -239,55 +141,36 @@ impl Task {
         }
     }
 
-    fn check_directory(&self) -> Result<()> {
-        let dir = fs::symlink_metadata(self.collector.parent().unwrap())?;
-        ensure!(
-            dir.is_dir() && dir.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
-            "采集目录无效"
-        );
-        if self.collector.try_exists()? {
-            let file = fs::symlink_metadata(&self.collector)?;
-            ensure!(
-                file.is_file() && file.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
-                "采集副本无效"
-            );
-        }
-        Ok(())
-    }
-
     pub fn install(&self, pid: u32) -> Result<()> {
-        self.check_user(pid)?;
+        self.target.check_user(pid)?;
         scheduler(|folder| {
             let existing = self.registered(folder)?;
-            let directory = self.collector.parent().unwrap();
+            let directory = self.target.collector.parent().unwrap();
             let created = match fs::create_dir(directory) {
                 Ok(()) => true,
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => false,
                 Err(e) => return Err(e.into()),
             };
-            self.check_directory()?;
-            let source = std::env::current_exe()?;
-            let present = self.collector.try_exists()?;
-            let changed = !present || digest(&source)? != digest(&self.collector)?;
+            self.target.check_directory()?;
+            let image = Self::expected_image()?;
+            let present = self.target.collector.try_exists()?;
+            let changed = !present || fs::read(&self.target.collector)? != image;
             ensure!(
                 !present || !changed || existing.is_some(),
                 "同名采集文件已存在"
             );
             if changed {
                 // 先在受保护目录中创建新文件，完整写入后才替换旧版本，绝不沿用便携版文件权限。
-                let mut input = OpenOptions::new()
-                    .read(true)
-                    .share_mode(FILE_SHARE_READ)
-                    .open(source)?;
                 let stage = self
+                    .target
                     .collector
                     .with_extension(format!("{}.tmp", std::process::id()));
                 let mut out = File::create_new(&stage)?;
                 let result = (|| -> io::Result<()> {
-                    io::copy(&mut input, &mut out)?;
+                    out.write_all(&image)?;
                     out.sync_all()?;
                     drop(out);
-                    fs::rename(&stage, &self.collector)
+                    fs::rename(&stage, &self.target.collector)
                 })();
                 if result.is_err() {
                     let _ = fs::remove_file(&stage);
@@ -301,14 +184,14 @@ impl Task {
             // 登录用户仅获读、执行权限，任务的修改和删除仍需管理员确认。禁止同名覆盖。
             let acl = format!(
                 "O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;{})",
-                self.sid
+                self.target.sid
             );
             let result = unsafe {
                 folder.RegisterTask(
                     &self.name,
                     &self.xml().as_str().into(),
                     TASK_CREATE.0 | TASK_DONT_ADD_PRINCIPAL_ACE.0,
-                    &VARIANT::from(self.sid.as_str()),
+                    &VARIANT::from(self.target.sid.as_str()),
                     &VARIANT::default(),
                     TASK_LOGON_INTERACTIVE_TOKEN,
                     &VARIANT::from(acl.as_str()),
@@ -322,7 +205,7 @@ impl Task {
                         return Ok(());
                     }
                     if !present {
-                        let _ = fs::remove_file(&self.collector);
+                        let _ = fs::remove_file(&self.target.collector);
                     }
                     if created {
                         let _ = fs::remove_dir(directory);
@@ -338,11 +221,12 @@ impl Task {
     }
 
     pub fn run(&self) -> Result<()> {
-        ensure!(self.collector.is_file(), "需授权系统采集");
-        self.check_directory()?;
+        ensure!(self.target.collector.is_file(), "需授权系统采集");
+        self.target.check_directory()?;
+        // 仅对比独立采集映像和已确认的发布身份。旧整包、采集端更新或换签都先等待用户确认。
         ensure!(
-            digest(&self.collector)? == digest(&std::env::current_exe()?)?,
-            "版本变更，请重新授权"
+            fs::read(&self.target.collector)? == Self::expected_image()?,
+            "采集端需重新授权"
         );
         scheduler(|folder| {
             let task = self.registered(folder)?.context("需授权系统采集")?;
@@ -354,19 +238,19 @@ impl Task {
     }
 
     pub fn remove(&self, pid: u32) -> Result<()> {
-        self.check_user(pid)?;
+        self.target.check_user(pid)?;
         scheduler(|folder| {
             self.registered(folder)?.context("未找到采集任务")?;
             unsafe { folder.DeleteTask(&self.name, 0)? };
             Ok(())
         })?;
         // 主进程关闭管道后等待采集副本正常释放 ETW 和映像，避免强杀或递归删除。
-        if !self.collector.try_exists()? {
+        if !self.target.collector.try_exists()? {
             return Ok(());
         }
-        self.check_directory()?;
+        self.target.check_directory()?;
         for _ in 0..60 {
-            match fs::remove_file(&self.collector) {
+            match fs::remove_file(&self.target.collector) {
                 Ok(()) => break,
                 Err(e) if e.kind() == ErrorKind::NotFound => break,
                 Err(e) if e.kind() == ErrorKind::PermissionDenied => {
@@ -375,8 +259,8 @@ impl Task {
                 Err(e) => return Err(e.into()),
             }
         }
-        ensure!(!self.collector.try_exists()?, "采集副本仍被占用");
-        let _ = fs::remove_dir(self.collector.parent().unwrap());
+        ensure!(!self.target.collector.try_exists()?, "采集副本仍被占用");
+        let _ = fs::remove_dir(self.target.collector.parent().unwrap());
         Ok(())
     }
 }
@@ -388,12 +272,15 @@ mod tests {
     #[test]
     fn authorization_is_per_user_and_has_no_login_triggers() {
         let task = Task::current().unwrap();
-        task.check_user(std::process::id()).unwrap();
-        assert!(task.collector.starts_with(program_files().unwrap()));
+        task.target.check_user(std::process::id()).unwrap();
+        assert_eq!(
+            task.target.collector,
+            Installation::current().unwrap().collector
+        );
         assert!(!task.is_collector(std::process::id()));
-        assert!(task.check_client(std::process::id()).is_err());
+        assert!(task.target.verify_client(std::process::id()).is_err());
         let xml = task.xml();
-        assert!(xml.contains(&format!("<UserId>{}</UserId>", task.sid)));
+        assert!(xml.contains(&format!("<UserId>{}</UserId>", task.target.sid)));
         assert!(!xml.contains("<Triggers>"));
         assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
         assert!(xml.contains("<Arguments>--etw-auto $(Arg0)</Arguments>"));

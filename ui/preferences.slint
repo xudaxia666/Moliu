@@ -225,10 +225,12 @@ export component Settings inherits Rectangle {
                             if !root.system-on && !root.system-pending: Act {size:Theme.secondary;label:"授权并自动采集";clicked=>{root.authorize();}}
                             if root.system-auto: Act {enabled:!root.system-pending;size:Theme.secondary;label:"撤销授权";clicked=>{root.revoke();}}
                         }
-                        Muted {text:root.system-note!="" ? root.system-note : root.system-auto ?
-                            "已授权自动采集。启动墨流时按需运行 Windows 采集任务，退出墨流后停止。" :
+                        Muted {text:root.system-note!="" ? root.system-note : root.system-auto && !root.system-on && !root.system-pending ?
+                            "系统采集未启动。若提示重新授权，请点击「授权并自动采集」确认更新采集程序。" :
+                            root.system-auto ?
+                            "已授权自动采集。仅升级主程序可沿用授权，退出墨流后停止采集。" :
                             root.system-on ? "通过 Windows ETW 采集 TCP / UDP 字节数，退出墨流后停止。" :
-                            "自动采集只需确认一次。Windows 计划任务随墨流启动和退出，仅采集 TCP / UDP 流量。";
+                            "首次启用或采集程序更新时需确认授权。仅统计 TCP / UDP 流量，退出墨流后停止。";
                             wrap:word-wrap;height:root.compact ? 39px : 43px;font-size:root.narrow ? Theme.compact : Theme.secondary;}
                         Rule {}
                         Heading {symbol:"\u{e9e9}";label:"常规";size:Theme.heading;height:root.compact ? 26px : 40px;}
@@ -281,7 +283,7 @@ export component Settings inherits Rectangle {
         HorizontalLayout {
             height:root.small ? 41px : 54px;spacing:root.small ? 6px : 12px;padding-left:10px;padding-right:10px;
             Glyph {text:"\u{e946}";}
-            T {text:"关于墨流    0.2.0    ·    MIT    ·    xudaxia666";font-size:root.small ? Theme.compact : Theme.secondary;horizontal-stretch:0;}
+            T {text:"关于墨流    0.3.0    ·    MIT    ·    xudaxia666";font-size:root.small ? Theme.compact : Theme.secondary;horizontal-stretch:0;}
             Rectangle {width:1px;VRule {height:23px;}}
             // 署名组件需完整展示版本和官网，在独立弹窗内保留其原生链接。
             credit := Act {label:"Made with Slint";size:Theme.secondary;plain:true;clicked=>{about.show();}}

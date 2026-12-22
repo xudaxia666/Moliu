@@ -1,6 +1,6 @@
 [package]
 name = "moliu"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -13,6 +13,7 @@ name = "Moliu"
 path = "src/main.rs"
 
 [dependencies]
+moliu-collector = { path = "collector" }
 anyhow = "1"
 chrono = "0.4"
 named_pipe = "0.4"

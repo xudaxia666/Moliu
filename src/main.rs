@@ -13,17 +13,27 @@ mod view;
 slint::include_modules!();
 fn main() {
     let arg = std::env::args().nth(1).unwrap_or_default();
+    if arg == "--collector-info" {
+        match etw_task::package_info() {
+            Ok(info) => println!("{info}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if matches!(
         arg.as_str(),
         "--etw" | "--etw-auto" | "--etw-enable" | "--etw-remove"
     ) {
-        // 计划任务只能进入固定采集分支。空参数、非 PID 或多余参数均退出，绝不启动主界面。
-        let Some(pid) = client_pid(std::env::args().skip(2)) else {
+        // 自动任务只允许进入独立采集程序。主程序保留显式授权、仅本次与撤销入口。
+        let Some(pid) = moliu_collector::client_pid(std::env::args().skip(2)) else {
             std::process::exit(2);
         };
         let result = match arg.as_str() {
             "--etw" => etw::helper(pid, etw::Launch::Once),
-            "--etw-auto" => etw::helper(pid, etw::Launch::Restore),
+            "--etw-auto" => std::process::exit(2),
             "--etw-enable" => etw::helper(pid, etw::Launch::Enable),
             "--etw-remove" => etw::remove(pid),
             _ => unreachable!(),
@@ -118,30 +128,5 @@ fn main() {
     let screens = arg == "--screenshots";
     if let Err(e) = view::run(screens || arg == "--demo", arg == "--tray", screens) {
         platform::fatal(&format!("启动失败：{e}"));
-    }
-}
-
-fn client_pid(mut arguments: impl Iterator<Item = String>) -> Option<u32> {
-    let value = arguments.next()?;
-    if arguments.next().is_some() || !value.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    value.parse().ok().filter(|pid| *pid > 0)
-}
-
-#[test]
-fn scheduled_helper_only_takes_one_positive_pid() {
-    let parse = |v: &[&str]| client_pid(v.iter().map(|s| s.to_string()));
-    assert_eq!(parse(&["824"]), Some(824));
-    for args in [
-        &[][..],
-        &["0"],
-        &["-1"],
-        &["+4"],
-        &["$(Arg0)"],
-        &["12 --demo"],
-        &["12", "--tray"],
-    ] {
-        assert_eq!(parse(args), None);
     }
 }

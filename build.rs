@@ -7,9 +7,42 @@ use std::{
     env,
     fs::{self, File},
     path::PathBuf,
+    process::Command,
 };
 
+fn build_collector() {
+    // 采集端独立锁定依赖和编译目录。主程序升级、资源变化及 Slint 的特性不能改变授权副本。
+    for path in [
+        "collector/Cargo.toml",
+        "collector/Cargo.lock",
+        "collector/src",
+    ] {
+        println!("cargo:rerun-if-changed={path}");
+    }
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let target = env::var("TARGET").unwrap();
+    let cache = out.ancestors().nth(3).unwrap().join("moliu-collector");
+    let mut cmd = Command::new(env::var_os("CARGO").unwrap());
+    cmd.args(["rustc", "--locked", "--release", "--bin", "Collector"])
+        .args(["--manifest-path", "collector/Cargo.toml", "--target-dir"])
+        .arg(&cache)
+        .args(["--target", &target])
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .env_remove("CARGO_MAKEFLAGS");
+    if target.ends_with("-msvc") {
+        // 去掉 PE 链接时间带来的无意义差异，让相同采集代码重建后仍可复用。
+        cmd.args(["--", "-C", "link-arg=/Brepro"]);
+    }
+    assert!(
+        cmd.status().expect("启动采集端构建失败").success(),
+        "采集端构建失败"
+    );
+    let exe = cache.join(target).join("release/Collector.exe");
+    println!("cargo:rustc-env=MOLIU_COLLECTOR={}", exe.display());
+}
+
 fn main() {
+    build_collector();
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     // 应用窗口与托盘共用同一份源图，构建期生成不同 DPI 的资源。
     for name in ["moliu", "qingchuan"] {

@@ -7,7 +7,7 @@
 ## 开始使用
 
 1. 在 Windows 10 或 11 x64 上正常运行 Clash Verge Rev。启动 `Moliu.exe`，墨流会读取当前 Windows 用户的运行配置，优先接入本机 Mihomo 控制管道。
-2. 点击「授权并自动采集」，在 Windows 提示中确认一次。以后手动打开墨流或开机在托盘运行时，会自动恢复未经过 Clash 的 TCP 和 UDP 统计。旧版授权只对当次运行有效，升级后需首次确认。
+2. 点击「授权并自动采集」，在 Windows 提示中确认一次。以后手动打开墨流或开机在托盘运行时，会自动恢复未经过 Clash 的 TCP 和 UDP 统计。从 v0.2.0 或更早版本首次迁移到独立采集程序，需要重新确认一次。
 3. 在「用量分析」按应用、域名或节点查看去向。在「连接明细」筛选走向，选中记录查看出口链、规则、地址和活动时间。
 4. 在「订阅用量」查看当前及其他远程订阅。可手动校准，或在「设置」中开启每 15 分钟仅对当前订阅校准一次。
 
@@ -20,7 +20,8 @@
 - 如需开机后自动统计，在「设置 → 常规」勾选「启动 Windows 时在托盘运行」并保存。授权采集不会更改这个开关。退出墨流会停止采集，保留下次启动的授权。
 - 「授权并自动采集」为当前 Windows 用户创建按需运行的计划任务 `Moliu.ETW.<用户 SID>`，只启动 `%ProgramFiles%\Moliu.ETW.<用户 SID>\Collector.exe` 的采集模式。主界面保持原权限，任务不保存密码，没有独立的开机触发器。授权后可在「设置 → 采集状态」点击「撤销授权」，确认后停止采集并移除任务和副本。
 - 只想临时启用时，在「设置 → 采集状态」点「仅本次」。若需要其他管理员账号确认，或系统策略禁止创建任务，自动授权可能无法保存，界面会提示「仅本次采集」。未授权、取消或恢复失败时，墨流继续统计 Clash 流量，不会自动弹出授权请求。
-- 采集副本会校验当前登录用户、会话和程序内容。更换不同版本的可执行文件后，需再次确认以更新受保护的副本。卸载前可先撤销授权，再删除便携版。
+- **正式版仅更新主程序时可沿用已有授权。** 墨流仍是单个便携文件。自动采集使用独立的采集程序，校验当前登录用户、会话、实际管道进程和发布签名。界面、图表和订阅功能的更新不影响相同发布密钥、相同采集程序的授权。
+- 采集程序本身有变化、发布密钥更换或受保护的副本缺失时，需再次点击「授权并自动采集」。采集端依赖和编译工具变化也可能改变二进制文件。恢复失败时不会自动弹出提权提示。卸载前可先撤销授权，再删除便携版。
 
 ## 查看与对比
 
@@ -69,12 +70,30 @@ cargo build --release --locked
 .\target\release\Moliu.exe
 ```
 
-程序图标和晴川山水会在构建时嵌入可执行文件。可将生成的 `Moliu.exe` 单独复制到本地目录运行。
+程序图标、晴川山水和独立采集程序会在构建时嵌入 `Moliu.exe`。采集端使用 `collector/Cargo.lock` 单独构建。上面的命令生成未签名开发版，只授权与首次确认时完全相同的主程序，适用于本地开发。
+
+### 构建支持跨版本复用授权的便携包
+
+在 Windows 上用 PowerShell 7.2 或更新版本运行以下命令。只有首次创建自己的发布身份时，才在第一条命令后加 `-InitializeKey`。
+
+```powershell
+.\scripts\build-release.ps1
+.\target\dist\Moliu.exe --collector-info | Out-String
+```
+
+脚本通过 Windows CNG 使用当前用户的墨流专用非导出密钥。签名用于采集端验证主程序及配套采集映像，不安装系统证书，不更改 Windows 的 UAC 设置。发布独立 EXE 和制作 ZIP 时都取 `target\dist\Moliu.exe`，不要再修改签名后的程序。此脚本不创建 Git 标签、不上传文件。
+
+持续发布时使用相同 Windows 用户及密钥。密钥丢失或更换构建机后重新生成密钥，用户需要重新确认一次。对比前后两次输出中的 `installed`，值相同且 `signed=true` 表示同一授权副本可复用。`--collector-info` 仅读取程序自身，不读取系统流量或更改授权。
+
+### 本地检查
 
 ```powershell
 cargo fmt --all -- --check
 cargo clippy --release --locked --all-targets -- -D warnings
 cargo test --release --locked
+cargo fmt --manifest-path collector/Cargo.toml --all -- --check
+cargo clippy --manifest-path collector/Cargo.toml --release --locked --all-targets -- -D warnings
+cargo test --manifest-path collector/Cargo.toml --release --locked
 ```
 
 `Moliu.exe --demo` 使用独立的内存样本，不接入实际 Clash 或系统流量。`--screenshots` 使用相同样本运行界面检查并将截图写入工作目录下的 `.qa`。`--tray` 仅在托盘启动。
