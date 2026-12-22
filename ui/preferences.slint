@@ -281,7 +281,7 @@ export component Settings inherits Rectangle {
         HorizontalLayout {
             height:root.small ? 41px : 54px;spacing:root.small ? 6px : 12px;padding-left:10px;padding-right:10px;
             Glyph {text:"\u{e946}";}
-            T {text:"关于墨流    0.1.0    ·    MIT    ·    xudaxia666";font-size:root.small ? Theme.compact : Theme.secondary;horizontal-stretch:0;}
+            T {text:"关于墨流    0.2.0    ·    MIT    ·    xudaxia666";font-size:root.small ? Theme.compact : Theme.secondary;horizontal-stretch:0;}
             Rectangle {width:1px;VRule {height:23px;}}
             // 署名组件需完整展示版本和官网，在独立弹窗内保留其原生链接。
             credit := Act {label:"Made with Slint";size:Theme.secondary;plain:true;clicked=>{about.show();}}
