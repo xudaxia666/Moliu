@@ -1,6 +1,7 @@
 use crate::{
-    Column, Desktop, Entry, Period, PlanInfo, Rank, SortKey, Stat, chart,
-    data::{Query, Settings},
+    Badge, Column, Desktop, Entry, Inspector, Location, Period, PlanInfo, Rank, SortKey, Stat,
+    chart,
+    data::{Appearance, Query, Scope, Settings},
     engine::{Command, State, Worker},
     model::*,
     platform,
@@ -101,6 +102,7 @@ fn query(ui: &Desktop) -> Query {
     };
     if (1..=3).contains(&page) {
         q.range = ui.get_range();
+        q.filter = ui.get_route();
         if q.range == 5 {
             q.date = ui.get_start_date().to_string();
             q.end_date = ui.get_end_date().to_string();
@@ -108,7 +110,12 @@ fn query(ui: &Desktop) -> Query {
         if page == 2 {
             q.term = ui.get_term().to_string();
             q.list_term = ui.get_list_term().to_string();
-            q.filter = ui.get_route();
+            q.scope = Scope {
+                app: ui.get_scope_app().to_string(),
+                host: ui.get_scope_host().to_string(),
+                node: ui.get_scope_node().to_string(),
+                id: ui.get_scope_id().to_string(),
+            };
             q.sort = ui.get_detail_sort();
             q.offset = ui.get_page_num();
         }
@@ -175,6 +182,7 @@ fn history_rows(report: &crate::data::Report, sort: SortKey, system: bool) -> Mo
     model(indices.into_iter().map(|i| {
         Period {
             label: report.labels[i].clone().into(),
+            date: report.days.get(i).cloned().unwrap_or_default().into(),
             values: model(
                 counts(&report.points[i])
                     .into_iter()
@@ -206,13 +214,151 @@ fn keep_position(entries: &mut Vec<Entry>, index: usize, mut watched: Entry) {
     entries.insert(index.min(entries.len()), entry);
 }
 
+// 只在系统图标缺失时显示应用名首字。同一应用在连接列表与排行中的颜色一致。
+fn badge(name: &str) -> Badge {
+    let colors = [
+        (33, 110, 196),
+        (31, 137, 111),
+        (120, 90, 184),
+        (35, 122, 161),
+        (177, 86, 52),
+        (66, 94, 152),
+        (28, 132, 91),
+    ];
+    let index = name
+        .bytes()
+        .fold(0usize, |v, c| (v * 31 + usize::from(c)) % colors.len());
+    let (r, g, b) = colors[index];
+    Badge {
+        letter: name
+            .chars()
+            .next()
+            .unwrap_or('?')
+            .to_uppercase()
+            .to_string()
+            .into(),
+        tint: slint::Color::from_rgb_u8(r, g, b),
+    }
+}
+
+fn flow_key(f: &Flow) -> String {
+    format!("{}\n{}\n{}", f.id, f.route as i32, f.node)
+}
+
+fn inspect_flow(f: &Flow) -> Inspector {
+    let elapsed = (f.last - f.start).max(0);
+    let missing =
+        |value: &str| SharedString::from(if value.is_empty() { "未提供" } else { value });
+    Inspector {
+        key: flow_key(f).into(),
+        app: f.app.clone().into(),
+        host: f.host.clone().into(),
+        target: if f.port.is_empty() {
+            f.host.clone()
+        } else {
+            format!("{}:{}", f.host, f.port)
+        }
+        .into(),
+        code: f.route as i32,
+        chain: if f.chain.is_empty() {
+            f.route.label()
+        } else {
+            &f.chain
+        }
+        .into(),
+        rule: missing(&f.rule),
+        protocol: missing(&f.protocol),
+        ip: missing(&f.ip),
+        start: datetime(f.start, "%m-%d %H:%M:%S").into(),
+        last: datetime(f.last, "%m-%d %H:%M:%S").into(),
+        elapsed: format!("{} 分 {} 秒", elapsed / 60, elapsed % 60).into(),
+        path: if f.path.is_empty() {
+            "进程路径未提供".into()
+        } else {
+            f.path.clone().into()
+        },
+    }
+}
+
+fn live_matches(f: &Flow, app: &str, term: &str) -> bool {
+    (app.is_empty() || f.app == app)
+        && (term.is_empty()
+            || [
+                &f.app,
+                &f.host,
+                &f.node,
+                &f.rule,
+                &f.ip,
+                &f.chain,
+                &f.protocol,
+                &f.path,
+                &f.port,
+            ]
+            .iter()
+            .any(|field| field.to_lowercase().contains(term)))
+}
+
+struct LiveApp<'a> {
+    sample: &'a Flow,
+    routes: Totals,
+    rate: Bytes,
+    count: usize,
+}
+fn live_apps<'a>(flows: &[&'a Flow], sort: SortKey) -> Vec<LiveApp<'a>> {
+    // 只合并实时列表中的应用，不改变采样总数、趋势、订阅扣量或历史分组。
+    let mut groups = HashMap::new();
+    for f in flows {
+        let item = groups.entry(&f.app).or_insert_with(|| LiveApp {
+            sample: f,
+            routes: Totals::default(),
+            rate: Bytes::default(),
+            count: 0,
+        });
+        item.routes[f.route.index()] += f.bytes;
+        item.rate += f.bytes;
+        if f.id != "clash:residual" {
+            item.count += 1;
+        }
+    }
+    let mut apps: Vec<_> = groups.into_values().collect();
+    apps.sort_by(|a, b| {
+        let order = match sort.column {
+            Column::Name => a
+                .sample
+                .app
+                .to_lowercase()
+                .cmp(&b.sample.app.to_lowercase()),
+            Column::Count => a.count.cmp(&b.count),
+            Column::Upload => a.rate.up.cmp(&b.rate.up),
+            Column::Download => a.rate.down.cmp(&b.rate.down),
+            _ => a.rate.total().cmp(&b.rate.total()),
+        };
+        sort.direction(order)
+            .then_with(|| a.sample.app.cmp(&b.sample.app))
+    });
+    apps
+}
+
+fn sync_form(ui: &Desktop, settings: &Settings, startup: bool) {
+    ui.set_auto_launch(startup);
+    ui.set_font_px(settings.font_size.into());
+    ui.set_night(settings.appearance == Appearance::Night);
+    ui.set_keep_tray(settings.tray);
+    ui.set_auto_check(settings.auto);
+    ui.set_budget(settings.budget.to_string().into());
+    ui.set_spike(settings.spike.to_string().into());
+    ui.set_watch(settings.watch.clone().into());
+    ui.set_retention(settings.retention.to_string().into());
+}
+
 #[derive(Default)]
 struct View {
     icons: HashMap<String, Option<Image>>,
     current: Option<Arc<State>>,
     requested: Query,
     version: u64,
-    prev_detail: Option<Flow>,
+    startup: bool,
+    restore_scroll: Option<(f32, f32)>,
     live_rows: Rc<VecModel<Entry>>,
 }
 impl View {
@@ -232,8 +378,14 @@ impl View {
         let icon = self.icon(&f.path);
         let amt = if live { speed } else { bytes };
         Entry {
-            key: format!("{}\n{}\n{}", f.id, f.route as i32, f.node).into(),
+            key: flow_key(f).into(),
+            id: f.id.clone().into(),
             name: f.app.clone().into(),
+            badge: if icon.is_none() {
+                badge(&f.app)
+            } else {
+                Badge::default()
+            },
             address: f.host.clone().into(),
             code: f.route as i32,
             via: f.node.clone().into(),
@@ -296,17 +448,25 @@ impl View {
         ui.set_has_focus_icon(icon.is_some());
         ui.set_focus_icon(icon.unwrap_or_default());
         ui.set_selected(focus.into());
+        ui.set_focused_amounts(
+            focused
+                .map(|(_, (values, _))| stats(*values, state.system))
+                .unwrap_or_default(),
+        );
         ui.set_ranks(model(groups.into_iter().map(|(key, (v, path))| {
             let icon = if group == 0 { self.icon(path) } else { None };
             let [x, y, z, other] = v.map(|n| n.total() as f32 / max);
             Rank {
                 name: key.into(),
-                a: bytes(v[0].total()).into(),
-                b: bytes(v[1].total()).into(),
-                c: if !state.system && v[2].total() == 0 {
+                total: if sort.column == Column::Outside && !state.system && v[2].total() == 0 {
                     "—".into()
                 } else {
-                    bytes(v[2].total()).into()
+                    bytes(sort.amount(&v)).into()
+                },
+                badge: if group == 0 && icon.is_none() {
+                    badge(key)
+                } else {
+                    Badge::default()
                 },
                 x,
                 y,
@@ -364,14 +524,10 @@ impl View {
             self.version = state.settings_version;
             // 仅使用已落盘的设置更新全局字号，普通采样刷新不覆盖正在预览的选项。
             ui.set_saved_font_px(state.settings.font_size.into());
-            ui.set_font_px(state.settings.font_size.into());
-            ui.set_keep_tray(state.settings.tray);
-            ui.set_auto_check(state.settings.auto);
-            ui.set_budget(state.settings.budget.to_string().into());
-            ui.set_spike(state.settings.spike.to_string().into());
-            ui.set_watch(state.settings.watch.clone().into());
-            ui.set_retention(state.settings.retention.to_string().into());
-            ui.set_auto_launch(!state.preview && platform::startup());
+            ui.set_saved_night(state.settings.appearance == Appearance::Night);
+            ui.set_saved_auto_check(state.settings.auto);
+            self.startup = !state.preview && platform::startup();
+            sync_form(ui, &state.settings, self.startup);
         }
         ui.set_current_plan(
             state
@@ -433,14 +589,82 @@ impl View {
                     0.,
                 ),
             ]));
+            let app = ui.get_scope_app();
+            let term = ui.get_term().trim().to_lowercase();
+            live.retain(|f| live_matches(f, &app, &term));
+            if !app.is_empty() {
+                let rate = live.iter().fold(Bytes::default(), |mut a, f| {
+                    a += f.bytes;
+                    a
+                });
+                ui.set_app_total(
+                    format!("应用合计   ↓ {}   ↑ {}", speed(rate.down), speed(rate.up)).into(),
+                );
+            }
             let sort = ui.get_live_sort();
-            live.sort_by(|a, b| sort.compare_flow(a, b));
-            let mut entries = live
-                .into_iter()
-                .map(|f| self.row(f, true))
-                .collect::<Vec<_>>();
+            let selected = ui.get_selected();
+            let mut entries = if ui.get_by_app() {
+                live_apps(&live, sort)
+                    .into_iter()
+                    .map(|v| {
+                        let total = v.rate.total().max(1) as f32;
+                        let [proxy, direct, outside, unknown] =
+                            v.routes.map(|x| x.total() as f32 / total);
+                        let via = v
+                            .routes
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, n)| n.total() > 0)
+                            .map(|(i, _)| Route::from_code(i as i32 + 1).label())
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                        let icon = self.icon(&v.sample.path);
+                        Entry {
+                            key: v.sample.app.clone().into(),
+                            name: v.sample.app.clone().into(),
+                            badge: if icon.is_none() {
+                                badge(&v.sample.app)
+                            } else {
+                                Badge::default()
+                            },
+                            stamp: v.count.to_string().into(),
+                            down: speed(v.rate.down).into(),
+                            up: speed(v.rate.up).into(),
+                            proxy,
+                            direct,
+                            outside,
+                            unknown,
+                            via: if via.is_empty() {
+                                "暂无活动".into()
+                            } else {
+                                via.into()
+                            },
+                            has_icon: icon.is_some(),
+                            icon: icon.unwrap_or_default(),
+                            ..Default::default()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                live.sort_by(|a, b| sort.compare_flow(a, b));
+                live.iter().map(|f| self.row(f, true)).collect::<Vec<_>>()
+            };
             if let Ok(i) = usize::try_from(ui.get_watched_index()) {
                 keep_position(&mut entries, i, ui.get_watched_row());
+            }
+            if !selected.is_empty() {
+                // 依据连接身份而非屏幕行号追踪。失活后保留刚才的详情，明确标为暂无活动。
+                let index = entries.iter().position(|e| e.key == selected);
+                ui.set_active_index(index.map_or(-1, |i| i as i32));
+                let active = live.iter().find(|f| flow_key(f) == selected.as_str());
+                ui.set_inactive(active.is_none());
+                if let Some(f) = active {
+                    ui.set_detail(inspect_flow(f));
+                } else if ui.get_detail().key != selected {
+                    ui.set_selected(Default::default());
+                }
+            } else {
+                ui.set_active_index(-1);
             }
             // 增量更新模型，刷新速度时保留列表滚动位置和悬停状态。
             let rows = &self.live_rows;
@@ -455,110 +679,95 @@ impl View {
                 }
             }
             ui.set_entries(ModelRc::from(rows.clone()));
-            chart::render(ui, state);
-            return;
-        }
-        if state.q != query(ui) {
-            if state.error.is_empty() || state.q.page != page {
-                ui.set_entries(Default::default());
-                ui.set_ranks(Default::default());
-                ui.set_has_focus_icon(false);
-                ui.set_breakdown(Default::default());
-                ui.set_periods(Default::default());
-                ui.set_plot(Image::default());
-                ui.set_summary(Default::default());
-                ui.set_x_labels(Default::default());
-                ui.set_y_labels(Default::default());
-                ui.set_hints(Default::default());
-                ui.set_has_next(false);
-                ui.set_dates(Default::default());
+            self.apply_scroll(ui);
+            if ui.get_selected().is_empty() {
+                chart::render(ui, state);
             }
             return;
         }
+        if state.q != query(ui) {
+            // 即使新查询失败，也不能把旧数据当成当前条件的命中结果。
+            ui.set_entries(Default::default());
+            ui.set_matched_total("—".into());
+            ui.set_detail(Inspector::default());
+            ui.set_ranks(Default::default());
+            ui.set_focused_amounts(Default::default());
+            ui.set_has_focus_icon(false);
+            ui.set_breakdown(Default::default());
+            ui.set_periods(Default::default());
+            ui.set_plot(Image::default());
+            ui.set_summary(Default::default());
+            ui.set_x_labels(Default::default());
+            ui.set_y_labels(Default::default());
+            ui.set_hints(Default::default());
+            ui.set_has_next(false);
+            ui.set_dates(Default::default());
+            return;
+        }
         if !force
-            && self
-                .current
-                .as_ref()
-                .is_some_and(|old| Arc::ptr_eq(&old.report, &state.report))
+            && self.current.as_ref().is_some_and(|old| {
+                old.settings.appearance == state.settings.appearance
+                    && Arc::ptr_eq(&old.report, &state.report)
+            })
         {
             // 窗口缩放时仅重画当前查询的曲线，不重新查询，也不重建列表和选中状态。
             let size = ui.get_plot().size();
-            if matches!(page, 2 | 3) && (size.width, size.height) != chart::plot_size(ui) {
+            if (page == 3 || page == 2 && ui.get_show_chart())
+                && (size.width, size.height) != chart::plot_size(ui)
+            {
                 chart::render(ui, state);
             }
             return;
         }
         ui.set_dates(state.report.range_label.clone().into());
-        ui.set_summary(stats(state.report.totals, state.system));
+        let matched = if page == 2 || state.q.filter != 0 {
+            state.report.matched
+        } else {
+            state.report.totals
+        };
+        ui.set_summary(stats(matched, state.system));
+        let n = chart::selected(matched, 0).total();
+        ui.set_matched_total(
+            if state.q.filter == Route::Outside as i32 && !state.system && n == 0 {
+                "—".into()
+            } else {
+                bytes(n).into()
+            },
+        );
         match page {
             1 => self.usage(ui, state),
             2 => {
-                chart::render(ui, state);
+                if ui.get_show_chart() {
+                    chart::render(ui, state);
+                }
                 ui.set_has_next(state.report.next);
-                let sel = ui.get_selected();
-                let mut entries = vec![];
-                // 查询切换后不能沿用上次选中行的进程和链路。无新增字节的活跃连接只存在于实时快照。
-                self.prev_detail = None;
-                for f in &state.report.rows {
-                    let entry = self.row(f, false);
-                    if entry.key == sel {
-                        self.prev_detail = Some(f.clone());
+                if ui.get_reveal_match() {
+                    ui.set_reveal_match(false);
+                    if let [only] = state.report.rows.as_slice() {
+                        ui.set_selected(flow_key(only).into());
                     }
-                    entries.push(entry);
                 }
-                if !sel.is_empty() && self.prev_detail.is_none() && state.q.range == 0 {
-                    self.prev_detail = state
-                        .live
+                let sel = ui.get_selected();
+                if !sel.is_empty() {
+                    // 查询切换后不能沿用上次选中行的进程和链路。无新增字节的活跃连接只存在于实时快照。
+                    let found = state
+                        .report
+                        .rows
                         .iter()
-                        .find(|f| {
-                            format!("{}\n{}\n{}", f.id, f.route as i32, f.node) == sel.as_str()
-                        })
-                        .cloned();
-                }
-                if self.prev_detail.is_none() {
-                    ui.set_selected(Default::default());
-                }
-                if let Some(f) = &self.prev_detail {
-                    let chain = if f.chain.is_empty() {
-                        f.route.label()
+                        .find(|f| flow_key(f) == sel.as_str())
+                        .or_else(|| {
+                            (state.q.range == 0 && !state.q.scope.id.is_empty())
+                                .then(|| state.live.iter().find(|f| flow_key(f) == sel.as_str()))
+                                .flatten()
+                        });
+                    if let Some(f) = found {
+                        ui.set_detail(inspect_flow(f));
                     } else {
-                        &f.chain
-                    };
-                    let rule = if f.rule.is_empty() {
-                        "未提供"
-                    } else {
-                        &f.rule
-                    };
-                    let elapsed = (f.last - f.start).max(0);
-                    ui.set_detail(Entry {
-                        code: f.route as i32,
-                        track: format!(
-                            "{}     →     {}     →     {}:{}",
-                            f.app, chain, f.host, f.port
-                        )
-                        .into(),
-                        meta: format!(
-                            "命中规则   {}       协议   {}       IP   {}",
-                            rule, f.protocol, f.ip
-                        )
-                        .into(),
-                        address: format!(
-                            "开始   {}      最后活动   {}      活动跨度   {} 分 {} 秒",
-                            datetime(f.start, "%m-%d %H:%M:%S"),
-                            datetime(f.last, "%m-%d %H:%M:%S"),
-                            elapsed / 60,
-                            elapsed % 60
-                        )
-                        .into(),
-                        name: if f.path.is_empty() {
-                            "进程路径未提供".into()
-                        } else {
-                            f.path.clone().into()
-                        },
-                        ..Default::default()
-                    });
+                        ui.set_detail(Inspector::default());
+                        ui.set_selected(Default::default());
+                    }
                 }
-                ui.set_entries(model(entries));
+                ui.set_entries(model(state.report.rows.iter().map(|f| self.row(f, false))));
             }
             3 => {
                 chart::render(ui, state);
@@ -569,6 +778,14 @@ impl View {
                 ));
             }
             _ => {}
+        }
+        self.apply_scroll(ui);
+    }
+    fn apply_scroll(&mut self, ui: &Desktop) {
+        // 空模型会把 ListView 的偏移归零，等目标数据就绪后再恢复两栏的滚动位置。
+        if let Some((primary, secondary)) = self.restore_scroll.take() {
+            ui.set_scroll(primary);
+            ui.set_side_scroll(secondary);
         }
     }
 }
@@ -586,6 +803,11 @@ fn save(ui: &Desktop, tx: &mpsc::Sender<Command>) -> Result<()> {
         "请填写单个域名"
     );
     let cfg = Settings {
+        appearance: if ui.get_night() {
+            Appearance::Night
+        } else {
+            Appearance::Qingchuan
+        },
         font_size: ui.get_font_px().into(),
         retention: retention as i32,
         budget: num(ui.get_budget())?,
@@ -643,6 +865,75 @@ pub fn run(preview: bool, hidden: bool, screens: bool) -> Result<()> {
             view.show(&ui, &data, true);
         }
     });
+    // 顶部切换不走整张设置表单。等工作线程成功保存后再同步两个主题和控件色板。
+    let c = tx.clone();
+    ui.on_switch_theme(move |night| {
+        let _ = c.send(Command::Appearance(if night {
+            Appearance::Night
+        } else {
+            Appearance::Qingchuan
+        }));
+    });
+    let v = view.clone();
+    let weak = ui.as_weak();
+    ui.on_reset_form(move || {
+        let v = v.borrow();
+        if let (Some(ui), Some(state)) = (weak.upgrade(), &v.current) {
+            sync_form(&ui, &state.settings, v.startup);
+        }
+    });
+    let v = view.clone();
+    let weak = ui.as_weak();
+    ui.on_dirty(move || {
+        let v = v.borrow();
+        let (Some(ui), Some(state)) = (weak.upgrade(), &v.current) else {
+            return false;
+        };
+        let cfg = &state.settings;
+        ui.get_auto_launch() != v.startup
+            || ui.get_font_px() != i32::from(cfg.font_size)
+            || ui.get_night() != (cfg.appearance == Appearance::Night)
+            || ui.get_keep_tray() != cfg.tray
+            || ui.get_auto_check() != cfg.auto
+            || ui.get_budget().as_str() != cfg.budget.to_string()
+            || ui.get_spike().as_str() != cfg.spike.to_string()
+            || ui.get_retention().as_str() != cfg.retention.to_string()
+            || ui.get_watch().as_str() != cfg.watch
+    });
+    let stack = Rc::new(RefCell::new(Vec::<Location>::new()));
+    let history = stack.clone();
+    let weak = ui.as_weak();
+    ui.on_push(move |point| {
+        let mut history = history.borrow_mut();
+        if history.len() >= 32 {
+            history.remove(0);
+        }
+        history.push(point);
+        if let Some(ui) = weak.upgrade() {
+            ui.set_can_back(true);
+        }
+    });
+    let history = stack.clone();
+    let weak = ui.as_weak();
+    let v = view.clone();
+    ui.on_pop(move || {
+        let mut history = history.borrow_mut();
+        let point = history.pop().unwrap_or_default();
+        v.borrow_mut().restore_scroll = (point.page <= 3).then_some((point.scroll, point.side));
+        if let Some(ui) = weak.upgrade() {
+            ui.set_can_back(!history.is_empty());
+        }
+        point
+    });
+    let weak = ui.as_weak();
+    let v = view.clone();
+    ui.on_clear_stack(move || {
+        v.borrow_mut().restore_scroll = None;
+        stack.borrow_mut().clear();
+        if let Some(ui) = weak.upgrade() {
+            ui.set_can_back(false);
+        }
+    });
     let weak = ui.as_weak();
     ui.on_pick(move |key| {
         let Some(ui) = weak.upgrade() else {
@@ -650,21 +941,15 @@ pub fn run(preview: bool, hidden: bool, screens: bool) -> Result<()> {
         };
         if ui.get_page() == 0 {
             if let Some(row) = ui.get_entries().iter().find(|row| row.key == key) {
-                ui.set_page(2);
-                ui.set_range(0);
-                ui.set_page_num(0);
-                ui.set_route(row.code);
-                ui.set_list_term(Default::default());
-                ui.set_term(row.address);
-                ui.set_selected(key);
+                ui.invoke_trace(row);
             }
-        } else {
-            ui.set_selected(if ui.get_selected() == key {
-                Default::default()
-            } else {
-                key
-            });
+            return;
         }
+        ui.set_selected(if ui.get_selected() == key {
+            Default::default()
+        } else {
+            key
+        });
         ui.invoke_update();
     });
     let c = tx.clone();
@@ -783,6 +1068,23 @@ pub fn run(preview: bool, hidden: bool, screens: bool) -> Result<()> {
                 v.show(&ui, &data, false);
             }
             v.current = Some(data);
+        } else if visible.0.get()
+            && match ui.get_page() {
+                0 => ui.get_selected().is_empty(),
+                2 => ui.get_show_chart(),
+                3 => true,
+                _ => false,
+            }
+        {
+            // 首次显示、切换主题或调整窗口后，图表尺寸会在布局完成后才确定。
+            // 仅尺寸改变时复用当前快照重画，避免缩放旧位图使细线断裂。
+            let size = ui.get_plot().size();
+            if (size.width, size.height) != chart::plot_size(&ui)
+                && let Some(state) = view.borrow().current.as_ref()
+                && (ui.get_page() == 0 || state.q == query(&ui))
+            {
+                chart::render(&ui, state);
+            }
         }
     });
     let _test = if screens { Some(inspect(&ui)?) } else { None };
@@ -802,7 +1104,7 @@ fn inspect(ui: &Desktop) -> Result<Timer> {
     let timer = Timer::default();
     let weak = ui.as_weak();
     let mut step: usize = 0;
-    timer.start(TimerMode::Repeated, Duration::from_millis(720), move || {
+    timer.start(TimerMode::Repeated, Duration::from_millis(420), move || {
         let Some(ui) = weak.upgrade() else {
             return;
         };
@@ -822,23 +1124,22 @@ fn inspect(ui: &Desktop) -> Result<Timer> {
             }
         };
         // 顶栏和表格使用窗口逻辑坐标，截图覆盖实际点击路径，不移动系统鼠标。
-        let nav = |x| {
-            pointer(x, 30., true);
-            pointer(162., 30., false);
+        let click = |x, y| {
+            pointer(x, y, true);
+            pointer(86., 24., false);
         };
-        if step == 3 {
-            if let Some(row) = ui.get_entries().row_data(2) {
-                ui.invoke_pick(row.key);
-            }
-            step += 1;
-            return;
-        }
-        // 只在隔离截图中覆盖展示状态，验证未授权、空订阅不会压住操作入口。
-        if matches!(step, 33 | 34 | 54 | 55) {
+        let key = |s: SharedString| {
+            ui.window()
+                .dispatch_event(WindowEvent::KeyPressed { text: s.clone() });
+            ui.window()
+                .dispatch_event(WindowEvent::KeyReleased { text: s });
+        };
+        // 仅在隔离截图中模拟权限与无订阅状态，不启动采集。
+        if matches!(step, 33..=35 | 52) {
             ui.set_system_on(false);
-            ui.set_system_pending(step == 55);
+            ui.set_system_pending(step == 35);
             ui.set_sys_status(
-                if step == 55 {
+                if step == 35 {
                     "等待 Windows 授权"
                 } else {
                     "需授权系统采集"
@@ -847,19 +1148,19 @@ fn inspect(ui: &Desktop) -> Result<Timer> {
             );
             ui.set_current_plan(PlanInfo::default());
         }
-        if step == 56 {
+        if step == 36 {
             ui.set_system_auto(true);
             ui.set_system_on(true);
             ui.set_system_pending(false);
             ui.set_sys_status("系统采集中".into());
         }
         // 同一窗口连续渲染短值、长值与换单位的极端情况，便于检查四项指标是否横跳。
-        if (36..=38).contains(&step) {
+        if (40..=42).contains(&step) {
             let amounts = [
                 ["0 B/s", "7 B/s", "0 B", "1"],
                 ["1023 MB/s", "99.9 GB/s", "1023 GB", "99999"],
                 ["1.48 KB/s", "633 B/s", "1.31 GB", "70"],
-            ][step - 36];
+            ][step - 40];
             ui.set_metrics(model(
                 ["下载速度", "上传速度", "今日已记录", "活跃连接"]
                     .into_iter()
@@ -877,99 +1178,129 @@ fn inspect(ui: &Desktop) -> Result<Timer> {
         )
         .unwrap();
         match step {
-            0 => nav(311.),
-            1 => nav(410.),
-            2 => {}
-            4 => nav(507.),
-            5 => nav(605.),
-            6 => nav(809.),
-            7 => {
-                ui.window().set_size(slint::LogicalSize::new(1000., 640.));
-                ui.invoke_navigate(0);
-            }
-            8 => {
-                ui.invoke_navigate(2);
-                ui.set_route(3);
-                ui.invoke_update();
-            }
-            9 => {
-                ui.window().set_size(slint::LogicalSize::new(1220., 800.));
-                ui.invoke_navigate(1);
-            }
-            10 => pointer(1010., 377., false),
-            11 => ui.invoke_navigate(0),
-            12 => pointer(284., 534., true),
-            13 => pointer(1145., 500., true),
-            14 => pointer(1145., 500., true),
-            15 => ui.invoke_navigate(2),
-            16 => {
-                pointer(726., 365., true);
-                for key in ["y", "o", "u"] {
-                    ui.window()
-                        .dispatch_event(WindowEvent::KeyPressed { text: key.into() });
-                    ui.window()
-                        .dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+            0 => click(265., 26.),
+            1 => ui.invoke_navigate(2),
+            2 => {
+                if let Some(row) = ui.get_entries().row_data(2) {
+                    ui.invoke_pick(row.key);
                 }
             }
-            17 => pointer(932., 408., true),
-            18 => pointer(740., 437., false),
-            19 => ui.invoke_navigate(3),
-            20 => pointer(1158., 454., true),
-            21 => pointer(1158., 454., true),
-            22 => {
-                ui.window().set_size(slint::LogicalSize::new(1000., 640.));
-                ui.invoke_navigate(1);
+            3 => ui.invoke_navigate(3),
+            4 => click(382., 26.),
+            5 => ui.invoke_navigate(5),
+            6 => ui.invoke_navigate(0),
+            7 => click(785., 26.),
+            8 => click(383., 323.),
+            9 => key(slint::platform::Key::DownArrow.into()),
+            10 => key(slint::platform::Key::Return.into()),
+            11 => ui.invoke_back(),
+            12 => click(483., 90.),
+            13 => click(375., 205.),
+            14 => ui.invoke_navigate(1),
+            15 => ui.invoke_navigate(2),
+            16 => {
+                ui.set_term("chrome".into());
+                ui.set_second_search(true);
+                ui.set_list_term("github".into());
+                ui.set_show_chart(true);
+                ui.invoke_arrange_detail(SortKey {
+                    column: Column::Download,
+                    ascending: false,
+                });
             }
-            23 => ui.invoke_navigate(3),
-            24 => ui.invoke_navigate(4),
-            25 => ui.invoke_navigate(5),
-            26 => {
-                // 只验证表单校验和确认提示，演示进程也不执行清除。
+            17 => ui.invoke_navigate(3),
+            18 => ui.invoke_navigate(4),
+            19 => ui.invoke_navigate(5),
+            20..=23 => ui.set_section((step - 19) as i32),
+            24 => {
                 ui.set_retention("0".into());
                 ui.invoke_save();
                 ui.set_confirming(true);
             }
-            27 => {
-                ui.set_retention("30".into());
-                ui.invoke_navigate(2);
-                ui.set_range(5);
-                ui.invoke_update();
-            }
-            28 => {
+            25 => {
+                ui.invoke_reset_form();
+                ui.invoke_navigate(0);
                 ui.window().set_size(slint::LogicalSize::new(1220., 800.));
-                ui.invoke_navigate(0);
-                ui.set_route(1);
+            }
+            26 => {
+                if let Some(row) = ui.get_entries().row_data(2) {
+                    ui.invoke_watch_connection(row, 2);
+                }
+            }
+            27 => pointer(247., 407., false),
+            28 => ui.invoke_navigate(1),
+            29 => ui.invoke_navigate(2),
+            30 => {
+                ui.set_range(5);
+                ui.set_show_chart(true);
                 ui.invoke_update();
             }
-            29 => pointer(613., 270., false),
-            30 => pointer(313., 533., true),
-            31 => pointer(1133., 455., true),
-            32 => ui.invoke_navigate(0),
-            33 => ui.invoke_navigate(5),
-            34 => pointer(421., 763., true),
-            35 => {
-                pointer(161., 30., true);
+            31 => ui.invoke_navigate(4),
+            32 => {
                 ui.window().set_size(slint::LogicalSize::new(854., 560.));
+                ui.invoke_switch_theme(false);
                 ui.invoke_navigate(0);
             }
-            36 | 37 => {}
-            38 => ui.invoke_navigate(5),
-            39 => pointer(374., 301., true),
-            40 => ui.invoke_save(),
-            41 => ui.invoke_navigate(0),
-            42 => ui.invoke_navigate(1),
-            43 => ui.invoke_navigate(2),
-            44 => ui.invoke_navigate(3),
-            45 => ui.invoke_navigate(4),
-            46 => ui.invoke_navigate(5),
-            47 => pointer(207., 301., true),
-            48 => ui.invoke_navigate(0),
-            49 => ui.invoke_navigate(5),
-            50 => pointer(319., 301., true),
-            51 => ui.invoke_save(),
-            52 => ui.invoke_navigate(0),
-            53 => ui.invoke_navigate(5),
-            54 | 55 => {}
+            33 => {
+                ui.invoke_navigate(5);
+                ui.set_section(1);
+            }
+            34 | 35 => {}
+            36 => ui.set_section(2),
+            37 => ui.set_section(3),
+            38 => ui.set_section(4),
+            39 => ui.invoke_navigate(0),
+            40 | 41 => {}
+            42 => ui.invoke_navigate(5),
+            43 => {
+                ui.set_font_px(18);
+                ui.set_night(true);
+            }
+            44 => ui.invoke_save(),
+            45 => ui.invoke_navigate(0),
+            46 => ui.invoke_navigate(1),
+            47 => ui.invoke_navigate(2),
+            48 => ui.invoke_navigate(3),
+            49 => ui.invoke_navigate(4),
+            50 => ui.invoke_navigate(5),
+            51 => ui.invoke_navigate(0),
+            52 => {
+                ui.window().set_size(slint::LogicalSize::new(1366., 768.));
+                ui.invoke_switch_theme(false);
+            }
+            53 => {
+                ui.window().set_size(slint::LogicalSize::new(1920., 1080.));
+                ui.invoke_switch_theme(true);
+            }
+            // 还原标准字号后通过实际控件核对同域名下钻、日期返回与主题预览。
+            54 => {
+                ui.window().set_size(slint::LogicalSize::new(854., 560.));
+                ui.invoke_navigate(5);
+                ui.set_font_px(14);
+                ui.set_night(false);
+                ui.invoke_save();
+            }
+            55 => ui.invoke_navigate(1),
+            56 => click(422., 473.),
+            57 => click(782., 27.),
+            58 => click(34., 81.),
+            59 => ui.invoke_navigate(3),
+            60 => click(87., 406.),
+            61 => click(34., 81.),
+            62 => ui.invoke_navigate(0),
+            63 => {
+                pointer(377., 314., true);
+                pointer(377., 314., true);
+            }
+            64 => ui.invoke_navigate(0),
+            65 => click(808., 213.),
+            66 => click(766., 171.),
+            67 => click(783., 26.),
+            68 => click(825., 26.),
+            69 => click(747., 179.),
+            70 => click(34., 81.),
+            71 => click(564., 323.),
+            72 => ui.invoke_reset_form(),
             _ => {
                 let _ = slint::quit_event_loop();
             }
@@ -983,6 +1314,46 @@ fn inspect(ui: &Desktop) -> Result<Timer> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn live_grouping_uses_all_matching_connections_and_excludes_residual_count() {
+        let chrome = Flow {
+            app: "Chrome".into(),
+            route: Route::Proxy,
+            host: "github.com".into(),
+            bytes: Bytes { down: 100, up: 10 },
+            id: "one".into(),
+            ..Default::default()
+        };
+        let direct = Flow {
+            id: "two".into(),
+            route: Route::Direct,
+            bytes: Bytes { down: 10, up: 20 },
+            ..chrome.clone()
+        };
+        let other = Flow {
+            id: "clash:residual".into(),
+            app: "待确认".into(),
+            route: Route::Unknown,
+            bytes: Bytes { down: 14, up: 2 },
+            ..Flow::default()
+        };
+        let apps = live_apps(
+            &[&chrome, &direct, &other],
+            SortKey {
+                column: Column::Count,
+                ascending: false,
+            },
+        );
+        assert_eq!(apps.len(), 2);
+        assert_eq!(apps[0].count, 2);
+        assert_eq!(apps[0].rate, Bytes { down: 110, up: 30 });
+        assert_eq!(apps[0].routes[0], chrome.bytes);
+        assert_eq!(apps[0].routes[1], direct.bytes);
+        assert_eq!(apps[1].count, 0);
+        assert!(live_matches(&chrome, "Chrome", "github"));
+        assert!(!live_matches(&chrome, "Chrom", "github"));
+        assert!(!live_matches(&chrome, "Chrome", "steam"));
+    }
     #[test]
     fn pinned_row_follows_connection_not_application_or_sample_index() {
         let entry = |key: &str, n: &str| Entry {

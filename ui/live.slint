@@ -1,0 +1,355 @@
+import { ListView, ScrollView } from "std-widgets.slint";
+import { Theme, T, Muted, Glyph, Rule, Act, Segments, Routes, SortKey, Column, SortHeader,
+    Plot, Panel, Stat, Entry, Inspector, Dot, Head, PlanInfo, Search, AppIcon } from "widgets.slint";
+
+// 四个指标固定为两列。为单位留出空间，只有本格超长数字会收小。
+component LiveMetrics inherits Rectangle {
+    in property <[Stat]> amounts;
+    callback today();
+    callback search();
+    height:root.width<305px ? 122px : 148px;
+    for s[i] in root.amounts : Rectangle {
+        x:mod(i,2)*parent.width/2;y:floor(i/2)*parent.height/2;
+        width:parent.width/2 - 3px;height:parent.height/2;
+        property <color> tone:i==0 ? Theme.down : i==1 ? Theme.up : Theme.ink;
+        property <length> unit-size:root.width<305px ? 12px : Theme.secondary;
+        HorizontalLayout {
+            y:0px;height:22px;spacing:4px;alignment:start;
+            Glyph {text:i==0 ? "\u{e74b}" : i==1 ? "\u{e74a}" : i==2 ? "\u{e787}" : "\u{e968}";
+                font-size:14px;width:15px;color:i==0 ? Theme.down : i==1 ? Theme.up : Theme.gray;}
+            Muted {text:s.title;font-size:root.width<305px ? min(14px,Theme.secondary) : Theme.body;}
+        }
+        digits := T {
+            x:0px;y:22px;width:parent.width - (s.unit=="" ? 0px : i==2 ? 2*parent.unit-size : 2.8*parent.unit-size) - 3px;
+            height:parent.height - 27px;
+            text:s.amount;font-weight:700;color:hit.has-hover && i>1 ? Theme.accent : parent.tone;
+            font-family:"Segoe UI";
+            font-size:min(root.width<305px ? 25px : 34px, self.width/max(2.6,0.59*s.amount.character-count));
+        }
+        T {x:min(digits.width,digits.preferred-width) + 4px;y:digits.y + 4px;
+            width:parent.width - self.x;height:digits.height;text:s.unit;color:Theme.gray;
+            font-family:"Segoe UI";font-size:parent.unit-size;}
+        hit := TouchArea {enabled:i>=2;mouse-cursor:pointer;clicked=>{if i==2 {root.today();}else{root.search();}}}
+    }
+}
+
+component QuotaRing inherits Rectangle {
+    in property <PlanInfo> plan;
+    private property <float> ratio:root.plan.remaining-ratio;
+    private property <color> tone:root.plan.expired || root.ratio<=0.1 ? Theme.red : root.ratio<=0.2 ? Theme.amber : Theme.accent;
+    border-width:5px;border-color:Theme.track;border-radius:self.width/2;
+    if root.ratio>0: Path {
+        width:100%;height:100%;viewbox-width:100;viewbox-height:100;
+        stroke:root.tone;stroke-width:5.6px;
+        property <angle> angle:min(0.9999,root.ratio)*360deg;
+        MoveTo {x:50;y:4;}
+        ArcTo {radius-x:46;radius-y:46;x:50+46*sin(parent.angle);y:50 - 46*cos(parent.angle);
+            sweep:true;large-arc:root.ratio>0.5;}
+    }
+    T {text:root.ratio>=0 ? round(root.ratio*1000)/10+"%" : "—";horizontal-alignment:center;
+        font-size:13px;font-weight:700;}
+}
+
+export component LiveOverview inherits Panel {
+    in property <[Stat]> metrics;
+    in property <PlanInfo> plan;
+    in property <image> river;
+    in-out property <int> span;
+    in property <image> plot;
+    in property <[string]> x-labels;
+    in property <[string]> y-labels;
+    in property <[string]> hints;
+    callback changed();
+    callback plans();
+    callback today();
+    callback search();
+    private property <bool> compact:root.width<305px || root.height<520px;
+    // 山水做订阅区的底图，山峰可以延伸至文字下方。仅为近景留少量空间，不挤压曲线。
+    private property <bool> scenic:root.plan.active && !Theme.night;
+    private property <length> art-height:min(root.width*0.385,root.compact ? 108px : 167px);
+    private property <length> inset:root.compact ? 14px : 21px;
+    clip:true;
+    if root.scenic: Rectangle {
+        // 小窗中红日原本正落在余额的单位上，向下错开，保留河面和小船。
+        y:parent.height - self.height + (root.width<305px ? 11px : 0px);height:root.art-height;
+        Image {source:root.river;width:100%;height:100%;image-fit:contain;vertical-alignment:bottom;}
+        Rectangle {background:@linear-gradient(180deg,#ffffff90 0%,#ffffff74 54%,#ffffff24 83%,#ffffff0d 100%);}
+        TouchArea {mouse-cursor:pointer;clicked=>{root.plans();}}
+    }
+    VerticalLayout {
+        x:0px;y:0px;width:100%;height:100%;
+        padding-left:root.inset;padding-right:root.inset;padding-top:root.inset;
+        padding-bottom:root.inset + (root.scenic ? root.art-height*0.13 : 0px);
+        spacing:root.compact ? 9px : 16px;
+        HorizontalLayout {
+            height:34px;
+            Head {text:"实时速率";font-size:root.compact ? min(Theme.heading,17px) : Theme.heading + 2px;}
+            Rectangle {horizontal-stretch:1;}
+            Segments {labels:["1 分钟","5 分钟"];width:root.compact ? 113px : 144px;current:root.span;
+                size:root.compact ? 12px : Theme.secondary;choose(i)=>{root.span=i;root.changed();}}
+        }
+        LiveMetrics {amounts:root.metrics;today=>{root.today();} search=>{root.search();}}
+        Plot {plot:root.plot;x-labels:root.x-labels;y-labels:root.y-labels;hints:root.hints;vertical-stretch:1;}
+        if root.plan.active: Rule {}
+        if root.plan.active: Rectangle {
+            height:root.compact ? 104px : 131px;
+            background:plan-hit.has-hover ? Theme.hover.with-alpha(root.scenic ? 0.3 : 1.0) : transparent;border-radius:9px;
+            HorizontalLayout {
+                spacing:root.compact ? 10px : 14px;
+                Rectangle {width:root.compact ? 64px : 80px;
+                    QuotaRing {plan:root.plan;width:parent.width;height:parent.width;}}
+                VerticalLayout {
+                    alignment:center;spacing:2px;
+                    HorizontalLayout {
+                        height:25px;
+                        T {horizontal-stretch:1;min-width:0px;font-weight:650;text:root.plan.name;}
+                        Glyph {text:"\u{e76c}";font-size:12px;color:Theme.muted;}
+                    }
+                    HorizontalLayout {height:30px;spacing:5px;
+                        Muted {text:"剩余";horizontal-stretch:0;}
+                        T {text:root.plan.left;font-size:root.compact ? min(Theme.heading + 1px,18px) : Theme.heading + 4px;
+                            font-weight:700;min-width:0px;color:root.plan.expired ? Theme.red : Theme.ink;}
+                    }
+                    Muted {text:"本机估算";height:18px;font-size:Theme.compact;color:root.scenic ? #324a66 : Theme.gray;}
+                    Muted {text:root.plan.expires+(root.plan.expired ? " 已到期" : " 到期");height:20px;
+                        min-width:0px;font-size:root.compact ? 12px : Theme.secondary;
+                        color:root.plan.expired ? Theme.red : root.scenic ? #324a66 : Theme.gray;}
+                }
+            }
+            accessible-role:button;accessible-label:"查看订阅用量";accessible-action-default=>{root.plans();}
+            plan-hit := TouchArea {mouse-cursor:pointer;clicked=>{root.plans();}}
+        }
+    }
+}
+
+export component ConnectionInfo inherits Panel {
+    in property <Inspector> detail;
+    in property <bool> inactive;
+    callback close();
+    callback records();
+    callback watch();
+    private property <bool> compact:self.width<310px || self.height<540px;
+    private property <length> inset:root.compact ? 13px : 20px;
+    VerticalLayout {
+        x:0px;y:0px;width:100%;height:100%;
+        padding:root.inset;spacing:root.compact ? 7px : 12px;
+        HorizontalLayout {
+            height:35px;spacing:6px;
+            Head {text:"当前连接";font-size:root.compact ? min(Theme.heading,16px) : Theme.heading + 2px;horizontal-stretch:0;}
+            Dot {tone:Theme.tint(root.detail.code);}
+            T {text:root.inactive ? "暂无活动" : Theme.caption(root.detail.code);min-width:0px;
+                font-size:Theme.compact;horizontal-stretch:1;color:Theme.label-color(root.detail.code);}
+            Act {plain:true;label:"收起";size:Theme.compact;clicked=>{root.close();}}
+        }
+        ScrollView {
+            vertical-stretch:1;
+            VerticalLayout {
+                width:root.width - root.inset*2 - 12px;spacing:root.compact ? 8px : 13px;alignment:start;
+                Rectangle {
+                    background:Theme.tint(root.detail.code).with-alpha(0.10);
+                    height:root.compact ? 126px : 154px;border-radius:10px;
+                    VerticalLayout {
+                        padding:9px;alignment:center;
+                        for name[i] in [root.detail.app,root.detail.chain,root.detail.target]: VerticalLayout {
+                            if i>0: Glyph {text:"\u{e74b}";font-size:13px;height:15px;color:Theme.muted;}
+                            HorizontalLayout {height:root.compact ? 24px : 32px;spacing:6px;
+                                Glyph {text:i==0 ? "\u{e7f4}" : i==1 ? "\u{e968}" : "\u{e774}";color:Theme.label-color(root.detail.code);font-size:16px;}
+                                T {text:name;min-width:0px;font-weight:600;font-size:root.compact ? min(Theme.secondary,15px) : Theme.body;}
+                            }
+                        }
+                    }
+                }
+                for value[i] in [root.detail.rule,root.detail.protocol,root.detail.ip,root.detail.start,root.detail.last,root.detail.elapsed]: HorizontalLayout {
+                    height:root.compact ? 19px : 23px;spacing:6px;
+                    Muted {text:["命中规则","协议","目标 IP","开始时间","最后活动","活动跨度"][i];
+                        font-size:root.compact ? min(13px,Theme.secondary) : Theme.secondary;horizontal-stretch:0;}
+                    T {text:value;font-size:root.compact ? min(14px,Theme.secondary) : Theme.secondary;
+                        horizontal-alignment:right;min-width:0px;horizontal-stretch:1;}
+                }
+                Muted {text:root.detail.path;min-width:0px;height:24px;font-size:Theme.compact;}
+            }
+        }
+        HorizontalLayout {
+            height:35px;
+            if root.detail.code!=3 && root.detail.host!="": Act {label:"关注域名走向";plain:true;size:Theme.compact;clicked=>{root.watch();}}
+            Rectangle {horizontal-stretch:1;}
+            Act {label:"查连接记录  ›";plain:true;size:Theme.compact;clicked=>{root.records();}}
+        }
+    }
+}
+
+// 连接视图两行分别显示应用/目标与走向/出口。速率始终单独分列，图钉只操作这一条连接。
+export component LiveList inherits Panel {
+    in property <[Entry]> items;
+    in property <bool> by-app;
+    in property <string> app;
+    in property <string> selected;
+    in property <int> route;
+    in property <bool> system-on;
+    in property <string> held;
+    in property <string> app-total;
+    in property <SortKey> sort-key;
+    in-out property <string> term;
+    in-out property <length> scroll-y;
+    callback filter(int);
+    callback mode(bool);
+    callback choose(Entry,int);
+    callback pin(Entry,int);
+    callback open(Entry);
+    callback records();
+    callback back();
+    callback clear-pin();
+    callback search();
+    callback sorted(SortKey);
+    callback move(int);
+    callback close();
+    callback enter();
+    callback show-held();
+    in property <int> active-index;
+    private property <bool> compact:self.width<685px;
+    private property <length> pad:root.compact ? 11px : 17px;
+    private property <length> w:self.width - 2*root.pad - 14px;
+    private property <length> rate:max(root.compact ? 78px : 96px,root.w*0.145);
+    private property <length> via:(root.w - root.rate*2 - 55px)*0.42;
+    private property <length> row-height:root.height<540px ? 54px : min(70px,root.height*0.083);
+    private property <length> small:root.compact ? min(Theme.compact,14px) : Theme.secondary;
+    private property <length> size:root.compact ? min(Theme.body,16px) : Theme.body;
+    public function focus-search(){search-box.activate();}
+    focus := FocusScope {
+        key-pressed(e)=>{
+            if e.text==Key.Escape {root.close();return accept;}
+            if e.text==Key.Return {root.enter();return accept;}
+            if e.text==Key.UpArrow || e.text==Key.DownArrow {
+                root.move(e.text==Key.UpArrow ? -1 : 1);
+                if root.active-index>=0 {
+                    root.scroll-y=min(0px,max(-root.active-index*root.row-height,min(root.scroll-y,body.height - (root.active-index + 1)*root.row-height)));
+                }
+                return accept;
+            }
+            return reject;
+        }
+    }
+    VerticalLayout {
+        x:0px;y:0px;width:100%;height:100%;
+        padding-top:10px;
+        HorizontalLayout {
+            height:35px;spacing:9px;padding-left:root.pad;padding-right:root.pad;
+            Segments {width:root.compact ? 106px : 128px;labels:["实时","记录"];current:0;size:root.compact ? 13px : Theme.secondary;
+                choose(i)=>{if i==1 {root.records();}}}
+            if root.app=="": Segments {width:root.compact ? 106px : 128px;labels:["连接","应用"];current:root.by-app ? 1 : 0;
+                size:root.compact ? 13px : Theme.secondary;choose(i)=>{root.mode(i==1);}}
+            if root.app!="": Act {label:"‹ 应用";plain:true;size:Theme.secondary;clicked=>{root.back();}}
+            if root.app!="": T {text:root.app;min-width:0px;font-weight:600;horizontal-stretch:1;font-size:root.size;}
+            Rectangle {horizontal-stretch:1;}
+            search-box := Search {width:root.compact ? 166px : 229px;placeholder-text:"搜索应用或地址";text<=>root.term;edited(v)=>{root.search();}}
+        }
+        Rectangle {height:45px;Routes {x:root.pad;width:root.w;selected:root.route;choose(i)=>{root.filter(i);}}}
+        Rectangle {background:Theme.header;height:31px;
+            HorizontalLayout {
+                x:root.pad;width:root.w;spacing:7px;
+                Rectangle {
+                    horizontal-stretch:1;
+                    HorizontalLayout {alignment:start;spacing:4px;
+                        SortHeader {size:root.small;label:"应用";column:name;sort-key:root.sort-key;sorted(s)=>{root.sorted(s);}}
+                        Muted {text:"/";font-size:root.small;}
+                        if !root.by-app: SortHeader {size:root.small;label:"目标地址";column:address;sort-key:root.sort-key;sorted(s)=>{root.sorted(s);}}
+                        if root.by-app: SortHeader {size:root.small;label:"连接数";column:count;sort-key:root.sort-key;sorted(s)=>{root.sorted(s);}}
+                    }
+                }
+                Rectangle {width:root.via;
+                    if root.by-app: Muted {text:"流量走向";font-size:root.small;}
+                    if !root.by-app: HorizontalLayout {spacing:4px;alignment:start;
+                        SortHeader {size:root.small;label:"走向";column:Column.route;sort-key:root.sort-key;sorted(s)=>{root.sorted(s);}}
+                        Muted {text:"/";font-size:root.small;}
+                        SortHeader {size:root.small;label:"出口";column:node;sort-key:root.sort-key;sorted(s)=>{root.sorted(s);}}
+                    }
+                }
+                SortHeader {size:root.small;label:"下载速度";column:download;sort-key:root.sort-key;align-end:true;width:root.rate;sorted(s)=>{root.sorted(s);}}
+                SortHeader {size:root.small;label:"上传速度";column:upload;sort-key:root.sort-key;align-end:true;width:root.rate;sorted(s)=>{root.sorted(s);}}
+                Rectangle {width:24px;}
+            }
+        }
+        body := Rectangle {
+            vertical-stretch:1;
+            if root.items.length==0: Muted {horizontal-alignment:center;
+                text:root.route==3 && !root.system-on ? "未开启系统采集" : root.term!="" ? "没有匹配的连接" : "正在等待此类流量";}
+            ListView {
+                content-y<=>root.scroll-y;
+                for row[i] in root.items: Rectangle {
+                    width:body.width - 14px;height:root.row-height;
+                    background:root.selected!="" && root.selected==row.key ? Theme.selected : tap.has-hover ? Theme.hover : transparent;
+                    accessible-role:button;accessible-label:row.name+" "+row.address;accessible-action-default=>{root.choose(row,i);}
+                    tap := TouchArea {
+                        mouse-cursor:pointer;
+                        clicked=>{focus.focus();root.choose(row,i);}
+                        double-clicked=>{if !root.by-app {root.open(row);}}
+                    }
+                    if root.selected==row.key && root.selected!="": Rectangle {x:0px;width:3px;background:Theme.accent;}
+                    HorizontalLayout {
+                        x:root.pad;width:root.w;spacing:7px;
+                        Rectangle {
+                            horizontal-stretch:1;
+                            HorizontalLayout {
+                                spacing:8px;
+                                AppIcon {size:24px;icon:row.icon;has-icon:row.has-icon;badge:row.badge;}
+                                VerticalLayout {
+                                    alignment:center;
+                                    T {text:row.name;min-width:0px;font-weight:600;font-size:root.size;height:23px;}
+                                    Muted {text:root.by-app ? row.stamp+" 条连接" : row.address;min-width:0px;font-size:root.small;height:20px;}
+                                }
+                            }
+                        }
+                        Rectangle {
+                            width:root.via;
+                            VerticalLayout {
+                                alignment:center;spacing:root.by-app ? 6px : 0px;
+                                if root.by-app: Rectangle {height:5px;border-radius:2px;background:Theme.track;clip:true;
+                                    HorizontalLayout {
+                                        for value[j] in [row.proxy,row.direct,row.outside,row.unknown]: Rectangle {
+                                            width:parent.width*value;background:Theme.tint(j+1);
+                                        }
+                                        Rectangle {horizontal-stretch:1;}
+                                    }
+                                }
+                                if !root.by-app: HorizontalLayout {height:23px;spacing:6px;
+                                    Dot {tone:Theme.tint(row.code);}
+                                    T {text:Theme.caption(row.code);color:Theme.label-color(row.code);font-size:root.small;font-weight:600;min-width:0px;}
+                                }
+                                Muted {text:row.via;min-width:0px;font-size:root.small;height:20px;}
+                            }
+                        }
+                        T {text:row.down;width:root.rate;horizontal-alignment:right;color:Theme.down;font-weight:650;
+                            font-size:root.compact ? min(Theme.secondary,14px) : Theme.body;}
+                        T {text:row.up;width:root.rate;horizontal-alignment:right;font-size:root.compact ? min(Theme.secondary,14px) : Theme.body;}
+                        Rectangle {
+                            width:24px;
+                            if root.by-app: Glyph {text:"\u{e76c}";font-size:14px;color:Theme.muted;}
+                            if !root.by-app: Path {
+                                width:18px;height:18px;viewbox-width:24;viewbox-height:24;
+                                commands:"M14 3 L21 10 L18 11 L14 15 L13 19 L5 11 L9 10 L13 6 Z M9 15 L3 21";
+                                stroke-width:1.35px;stroke:root.held==row.key || lock.has-hover ? Theme.accent : Theme.muted;
+                                fill:root.held==row.key ? Theme.accent : transparent;
+                            }
+                            accessible-role:button;
+                            accessible-label:root.by-app ? "查看应用连接" : root.held==row.key ? "取消固定" : "固定位置";
+                            accessible-action-default=>{if root.by-app {root.choose(row,i);}else{root.pin(row,i);}}
+                            if !root.by-app: Tooltip {Rectangle {background:Theme.paper;width:98px;height:28px;
+                                Muted {text:root.held==row.key ? "取消固定" : "固定位置";horizontal-alignment:center;}}}
+                            lock := TouchArea {mouse-cursor:pointer;clicked=>{if root.by-app {root.choose(row,i);}else{root.pin(row,i);}}}
+                        }
+                    }
+                    Rule {y:parent.height - 1px;}
+                }
+            }
+        }
+        Rule {}
+        HorizontalLayout {
+            height:34px;padding-left:root.pad;padding-right:root.pad;spacing:5px;
+            if root.held!="": Act {plain:true;label:"取消固定";size:root.small;clicked=>{root.clear-pin();}}
+            Muted {text:root.by-app ? "选择应用查看其连接" : root.app!="" ? root.app-total :
+                root.held!="" ? "已固定位置" : "单击看链路，双击查记录";font-size:root.small;min-width:0px;horizontal-stretch:1;}
+            Act {plain:true;label:root.held!="" ? "查看固定连接  ›" : "查看记录  ›";size:root.small;
+                clicked=>{if root.held!="" {root.show-held();}else {root.enter();}}}
+        }
+    }
+}

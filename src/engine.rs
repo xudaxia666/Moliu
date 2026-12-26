@@ -44,6 +44,7 @@ pub struct State {
 pub enum Command {
     Review(Query),
     Save(Settings),
+    Appearance(data::Appearance),
     Calibrate(String),
     Reload,
     Authorize,
@@ -110,12 +111,14 @@ fn seed(db: &mut rusqlite::Connection, plans: &Subscriptions) -> Result<Vec<Flow
             48,
         ),
         ("chrome.exe", "bilibili.com", 2, "DIRECT", 820, 32),
-        ("Code.exe", "github.com", 1, "香港 01", 612, 55),
+        // 同域名、同节点由两个进程访问，验证从排行到明细的精确筛选，合计保持不变。
+        ("Code.exe", "github.com", 1, "香港 01", 530, 50),
         ("Weixin.exe", "qq.com", 2, "DIRECT", 430, 46),
         ("OneDrive.exe", "203.0.113.18", 3, "系统网络", 286, 113),
         ("chrome.exe", "baidu.com", 2, "DIRECT", 153, 27),
         ("Telegram.exe", "telegram.org", 1, "新加坡 01", 126, 18),
         ("svchost.exe", "192.0.2.42", 3, "系统网络", 95, 20),
+        ("chrome.exe", "github.com", 1, "香港 01", 82, 5),
         ("chrome.exe", "example.net", 4, "待确认", 8, 2),
     ];
     let mut rows = vec![];
@@ -211,7 +214,12 @@ fn run(preview: bool, rx: mpsc::Receiver<Command>, publish: &dyn Fn(State)) -> R
     if preview {
         let t = now();
         for i in t - 299..t {
-            state.points.push_back(mock_point(i));
+            let mut totals = Totals::default();
+            let scale = demo_rate(i);
+            for f in &sample {
+                totals[f.route.index()] += f.bytes.rate(scale);
+            }
+            state.points.push_back(totals);
         }
     }
     loop {
@@ -230,6 +238,17 @@ fn run(preview: bool, rx: mpsc::Receiver<Command>, publish: &dyn Fn(State)) -> R
             Ok(cmd) => {
                 let handled = (|| -> Result<&str> {
                     match cmd {
+                        Command::Appearance(appearance) => {
+                            // 快捷切换仅保存主题，不提交设置页的草稿，也不触发清理或修改启动项。
+                            let mut updated = settings.clone();
+                            updated.appearance = appearance;
+                            updated.save(&db)?;
+                            settings = updated;
+                            state.settings = settings.clone();
+                            state.settings_version += 1;
+                            // 切换结果直接体现在全窗口，避免长提示盖住正在查看的连接。
+                            Ok("")
+                        }
                         Command::Save(new) => {
                             new.save(&db)?;
                             data::prune(&db, new.retention)?;
@@ -401,7 +420,6 @@ fn run(preview: bool, rx: mpsc::Receiver<Command>, publish: &dyn Fn(State)) -> R
                 state.plans = plans.cards();
                 state.plan_error = plans.error.clone();
             } else {
-                state.points.push_back(mock_point(t));
                 state.online = true;
                 state.system = true;
                 state.transport = "示例数据".into();
@@ -409,9 +427,12 @@ fn run(preview: bool, rx: mpsc::Receiver<Command>, publish: &dyn Fn(State)) -> R
                 state.sys_status = "模拟采集".into();
                 state.live = sample.clone();
                 state.active = sample.len();
+                // 图表、应用排行与连接行使用同一份演示快照，避免示例合计与曲线末端不一致。
+                let scale = demo_rate(t);
                 for f in &mut state.live {
-                    f.bytes = f.bytes.rate(420.);
+                    f.bytes = f.bytes.rate(scale);
                 }
+                state.points.push_back(sum(&state.live));
                 // 两个演示订阅用于对照当前与非当前卡片。演示模式下校准不会发起网络请求。
                 state.plans = vec![
                     Card {
@@ -470,29 +491,14 @@ fn run(preview: bool, rx: mpsc::Receiver<Command>, publish: &dyn Fn(State)) -> R
     }
     Ok(())
 }
-fn mock_point(i: i64) -> Totals {
+fn demo_rate(i: i64) -> f64 {
     let s = i as f64;
-    let n = (4.
+    let level = 4.0
         + (s * 0.08).sin() * 1.4
         + ((s * 0.023).cos() + 0.1).max(0.) * 6.0
         + (s * 0.97).cos() * 0.32
-        + (s * 0.175).cos() * 0.81)
-        * 1048576.;
-    [
-        Bytes {
-            down: n as u64,
-            up: (n * 0.103) as u64,
-        },
-        Bytes {
-            down: (n * 0.18) as u64,
-            up: 65000,
-        },
-        Bytes {
-            down: 225000,
-            up: 156000,
-        },
-        Bytes::default(),
-    ]
+        + (s * 0.175).cos() * 0.81;
+    4200.0 / level
 }
 
 fn top_proxy_app(rows: &[Flow]) -> Option<&str> {

@@ -10,10 +10,16 @@ use tiny_skia::{
 };
 
 const ROUTES: [[u8; 3]; 4] = [
-    [18, 100, 242],
-    [4, 191, 138],
-    [247, 155, 49],
-    [150, 131, 229],
+    [37, 129, 248],
+    [15, 185, 139],
+    [235, 149, 47],
+    [151, 124, 234],
+];
+const NIGHT: [[u8; 3]; 4] = [
+    [99, 157, 255],
+    [72, 209, 174],
+    [245, 183, 95],
+    [179, 153, 245],
 ];
 
 // Slint 布局使用逻辑像素，位图和笔宽按窗口实际缩放比例绘制。
@@ -64,7 +70,7 @@ fn curve(
     }
     let [r, g, b] = rgb;
     let mut paint = Paint::default();
-    // 浅色主题仅在主曲线下铺色，避免多条低流量曲线叠加后难以辨认。
+    // 仅在主曲线下铺色，避免多条低流量曲线叠加后难以辨认。
     if shade {
         let mut fill = path.clone();
         fill.line_to(x_max, h);
@@ -158,12 +164,21 @@ pub fn render(ui: &Desktop, state: &State) {
     let top = (max * 1.08 / step).ceil() * step;
     let (width, height) = plot_size(ui);
     let mut pix = Pixmap::new(width, height).unwrap();
+    let mut colors = if ui.get_visible_night() {
+        NIGHT
+    } else {
+        ROUTES
+    };
+    if real && ui.get_visible_night() {
+        colors[0] = [96, 227, 192];
+        colors[1] = [106, 158, 255];
+    }
     for (i, values) in series.iter().enumerate() {
         curve(
             &mut pix,
             values,
             top,
-            ROUTES[i],
+            colors[i],
             i == 0,
             real,
             ui.window().scale_factor(),
@@ -172,7 +187,12 @@ pub fn render(ui: &Desktop, state: &State) {
     let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(pix.width(), pix.height());
     buffer.make_mut_bytes().copy_from_slice(pix.data());
     ui.set_plot(Image::from_rgba8_premultiplied(buffer));
-    let steps = if ui.get_page() == 2 { 2 } else { 4 };
+    let steps = if ui.get_page() == 2 || real || ui.global::<PlotBounds>().get_inner_height() < 100.
+    {
+        2
+    } else {
+        4
+    };
     ui.set_y_labels(labels(
         (0..=steps)
             .rev()
@@ -188,7 +208,13 @@ pub fn render(ui: &Desktop, state: &State) {
             })
             .collect(),
     ));
-    let n = ticks.len().min(if real { 6 } else { 7 });
+    let n = ticks.len().min(if real {
+        (ui.global::<PlotBounds>().get_inner_width() / 70.)
+            .floor()
+            .clamp(2., 5.) as usize
+    } else {
+        7
+    });
     ui.set_x_labels(labels(
         (0..n)
             .map(|i| ticks[i * (ticks.len() - 1) / (n - 1).max(1)].clone())

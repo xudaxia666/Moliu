@@ -1,10 +1,19 @@
-import { LineEdit, ListView } from "std-widgets.slint";
-import { Choice, Search, Entry, Rank, Stat, PlanInfo, Theme, T, Muted, Head, Heading, Glyph, Rule,
-    PlotBounds, VRule, Act, Nav, Dot, Summary, Plot, FlowTable, Column, SortKey, Period, Panel, Landscape } from "widgets.slint";
-import { Usage, History, LiveSummary } from "reports.slint";
-import { PlanBalance, PlanCard, Settings } from "preferences.slint";
-export { PlotBounds, Entry, Rank, Stat, PlanInfo, Column, SortKey, Period }
+import { LineEdit, ListView, Palette } from "std-widgets.slint";
+import { Choice, Search, Badge, Entry, Inspector, Rank, Stat, PlanInfo, Theme, T, Muted, Head, Glyph, Rule,
+    PlotBounds, Act, Nav, Dot, Summary, Plot, FlowTable, Column, SortKey, Period, Panel, Segments, Routes } from "widgets.slint";
+import { LiveOverview, ConnectionInfo, LiveList } from "live.slint";
+import { Usage, History } from "reports.slint";
+import { PlanCard, Settings } from "preferences.slint";
+export { PlotBounds, Badge, Entry, Inspector, Rank, Stat, PlanInfo, Column, SortKey, Period }
 
+// 下钻和设置使用短期返回栈，不将地址、查询词或所选连接另行持久化。
+export struct Location {
+    page:int, group:int, route:int, range:int, first:string, last:string,
+    term:string, extra:string, second:bool, selected:string, number:int,
+    app:string, host:string, node:string, id:string, apps:bool, chart:bool,
+    pin:int, held:Entry, scroll:length, side:length, order:SortKey,
+    rank-order:SortKey,breakdown-order:SortKey,detail-order:SortKey,history-order:SortKey,
+}
 export component Desktop inherits Window {
     title: root.preview ? "墨流 · 示例数据" : "墨流";
     icon: root.logo;
@@ -40,12 +49,38 @@ export component Desktop inherits Window {
     in property <string> plan-error;
     in property <[PlanInfo]> plans;
     in property <[Stat]> summary;
+    in property <[Stat]> focused-amounts;
     in property <[Stat]> metrics;
     in property <[Entry]> entries;
     in property <[Rank]> ranks;
     in property <[Entry]> breakdown;
     in property <[Period]> periods;
-    in property <Entry> detail;
+    in property <Inspector> detail;
+    in property <bool> inactive;
+    in property <int> active-index:-1;
+    in property <string> app-total;
+    in property <string> matched-total;
+    in property <bool> saved-night;
+    in property <bool> saved-auto-check;
+    in-out property <bool> night;
+    out property <bool> visible-night:root.page==5 ? root.night : root.saved-night;
+    init=>{Palette.color-scheme=ColorScheme.light;}
+    changed visible-night=>{
+        Theme.night=root.visible-night;
+        Palette.color-scheme=root.visible-night ? ColorScheme.dark : ColorScheme.light;
+    }
+    in-out property <string> scope-app;
+    in-out property <string> scope-host;
+    in-out property <string> scope-node;
+    in-out property <string> scope-id;
+    in-out property <bool> by-app;
+    in-out property <length> scroll;
+    in-out property <length> side-scroll;
+    in-out property <bool> show-chart;
+    in-out property <bool> reveal-match;
+    in-out property <bool> second-search;
+    in-out property <int> section;
+    in property <bool> can-back;
     in property <image> plot;
     in property <[string]> x-labels;
     in property <[string]> y-labels;
@@ -65,8 +100,6 @@ export component Desktop inherits Window {
     in-out property <int> watched-index:-1;
     in-out property <Entry> watched-row;
     in-out property <string> list-term;
-    private property <int> order:0;
-    private property <[Column]> detail-fields:[Column.total,Column.download,Column.upload,Column.last,Column.name,Column.address,Column.route,Column.node];
     in-out property <int> page-num:0;
     in-out property <string> term;
     in-out property <string> selected;
@@ -83,6 +116,12 @@ export component Desktop inherits Window {
     in-out property <string> form-notice;
     callback update();
     callback pick(string);
+    callback switch-theme(bool);
+    callback push(Location);
+    callback pop()->Location;
+    callback clear-stack();
+    callback reset-form();
+    callback dirty()->bool;
     callback calibrate(string);
     callback authorize();
     callback authorize-once();
@@ -91,285 +130,352 @@ export component Desktop inherits Window {
     callback clear-data();
     callback reconnect();
     callback quit();
-    property <[string]> titles:["实时概览","用量分析","连接明细","历史趋势","订阅用量","设置"];
     private property <bool> small:root.width<965px;
     private property <bool> narrow:root.width<1100px;
     private property <bool> compact:root.height<730px;
-    private property <length> margin:root.small ? 8px : root.compact ? 10px : 13px;
-    private property <length> gap:root.small ? 8px : root.compact ? 10px : 16px;
-    property <[string]> routes:["全部","代理","Clash 直连","未经过 Clash","待确认"];
-    public function navigate(i:int) {
-        // 只在设置页预览，离开后使用最后一次成功保存的字号。
-        if root.page==5 && i!=5 {root.font-px=root.saved-font-px;}
-        root.page=i;root.selected="";root.term="";root.list-term="";root.route=0;
-        root.watched-index=-1;
-        root.page-num=0;root.confirming=false;root.form-notice="";
+    private property <length> margin:root.small ? 11px : root.compact ? 13px : 16px;
+    private property <length> gap:root.compact ? 9px : 14px;
+    private property <int> pending-page:-1;
+    private property <bool> scoped:root.scope-app!="" || root.scope-host!="" || root.scope-node!="" || root.scope-id!="";
+    private property <bool> analytical:root.page==1 || root.page==3;
+    public function remember() {
+        root.push({page:root.page, group:root.group, route:root.route, range:root.range,
+            first:root.start-date,last:root.end-date,term:root.term,extra:root.list-term,second:root.second-search,
+            selected:root.selected,number:root.page-num,app:root.scope-app,host:root.scope-host,
+            node:root.scope-node,id:root.scope-id,apps:root.by-app,chart:root.show-chart,pin:root.watched-index,
+            held:root.watched-row,scroll:root.scroll,side:root.side-scroll,order:root.live-sort,
+            rank-order:root.rank-sort,breakdown-order:root.breakdown-sort,detail-order:root.detail-sort,history-order:root.history-sort});
+    }
+    function restore(s:Location) {
+        root.page=s.page;root.group=s.group;root.route=s.route;root.range=s.range;
+        root.start-date=s.first;root.end-date=s.last;root.term=s.term;root.list-term=s.extra;root.second-search=s.second;
+        root.selected=s.selected;root.page-num=s.number;root.scope-app=s.app;root.scope-host=s.host;
+        root.scope-id=s.id;root.scope-node=s.node;root.by-app=s.apps;root.show-chart=s.chart;
+        root.watched-index=s.pin;root.watched-row=s.held;root.live-sort=s.order;
+        root.rank-sort=s.rank-order;root.breakdown-sort=s.breakdown-order;root.detail-sort=s.detail-order;root.history-sort=s.history-order;
+        root.scroll=s.scroll;root.side-scroll=s.side;root.update();
+    }
+    public function back() {
+        if root.page==5 && root.dirty() {root.pending-page=-2;return;}
+        if root.can-back {root.restore(root.pop());}
+        else {root.navigate(0);}
+    }
+    function clear-scope() {
+        root.scope-app="";root.scope-host="";root.scope-node="";root.scope-id="";root.reveal-match=false;
+    }
+    function prepare(i:int) {
+        root.clear-scope();root.selected="";root.term="";root.list-term="";root.second-search=false;
+        root.route=0;root.watched-index=-1;root.by-app=false;root.page-num=0;root.show-chart=false;
+        root.confirming=false;root.form-notice="";root.scroll=0px;root.side-scroll=0px;
         root.range=i==3 ? 2 : 0;
-        root.update();
+        if i==5 {root.reset-form();root.section=0;}
+        root.page=i;
+    }
+    public function navigate(i:int) {
+        if root.page==5 && i!=5 && root.dirty() {root.pending-page=i;return;}
+        if i==5 && root.page!=5 {root.remember();}else{root.clear-stack();}
+        root.prepare(i);root.update();
+    }
+    function preferences(i:int) {
+        if root.page!=5 {root.navigate(5);}
+        root.section=i;
+    }
+    function follow(i:int) {
+        root.remember();root.prepare(i);root.update();
     }
     function reset-query(){
-        root.selected="";root.page-num=0;root.update();
+        root.selected="";root.page-num=0;root.scroll=0px;root.side-scroll=0px;root.update();
     }
-    function drill(search:string,code:int){
-        root.term=search;root.list-term="";root.route=code;root.page=2;root.reset-query();
+    function filter(i:int) {
+        if root.route!=i {root.watched-index=-1;root.route=i;root.scope-id="";root.reset-query();}
     }
-    public function arrange-detail(s:SortKey){
-        root.detail-sort=s;
-        root.order=s.column==Column.download ? 1 : s.column==Column.upload ? 2 : s.column==Column.last ? 3 :
-            s.column==Column.name ? 4 : s.column==Column.address ? 5 : s.column==Column.route ? 6 : s.column==Column.node ? 7 : 0;
-        root.reset-query();
+    function drill(app:string,host:string,node:string,code:int) {
+        root.remember();
+        root.scope-app=app;root.scope-host=host;root.scope-node=node;root.scope-id="";
+        root.reveal-match=host!="" && (app!="" || node!="");
+        root.page=2;root.term="";root.list-term="";root.route=code;
+        root.second-search=false;root.show-chart=false;root.reset-query();
     }
+    function records(){
+        root.remember();root.range=0;root.page=2;root.show-chart=false;root.reset-query();
+    }
+    public function trace(row:Entry) {
+        root.remember();root.page=2;root.range=0;root.page-num=0;root.route=row.code;
+        root.list-term="";root.term="";root.scope-id=row.id;root.scope-app="";
+        root.scope-node=row.via;root.scope-host=row.address;root.selected=row.key;
+        root.show-chart=false;root.second-search=false;root.scroll=0px;root.update();
+    }
+    public function arrange-detail(s:SortKey){root.detail-sort=s;root.reset-query();}
     public function watch-connection(item:Entry, position:int) {
-        if root.watched-index>=0 && root.watched-row.key==item.key {
-            root.watched-index=-1;
-        } else {
-            root.watched-row=item;
-            root.watched-index=position;
-        }
+        if root.watched-index>=0 && root.watched-row.key==item.key {root.watched-index=-1;}
+        else {root.watched-row=item;root.watched-index=position;}
         root.update();
+    }
+    function choose-row(row:Entry) {
+        if root.by-app {
+            root.remember();root.scope-app=row.name;root.by-app=false;root.watched-index=-1;
+            if root.live-sort.column==Column.count {root.live-sort={column:Column.download,ascending:false};}
+            root.reset-query();
+        } else {
+            root.selected=root.selected==row.key ? "" : row.key;root.update();
+        }
+    }
+    function open-row(){
+        if root.selected!="" {root.pick(root.selected);}
+        else if root.watched-index>=0 {root.pick(root.watched-row.key);}
+        else {root.records();}
+    }
+    function dimension(i:int){
+        if (i==3 && root.page==3) || (i==root.group && root.page==1) {return;}
+        if i==3 {root.page=3;}else{root.page=1;root.group=i;}
+        root.term="";root.reset-query();
+    }
+    function day(date:string){
+        root.remember();root.start-date=date;root.end-date=date;root.range=5;root.page=1;root.group=0;
+        root.term="";root.reset-query();
     }
     VerticalLayout {
         x:0px;y:0px;width:100%;height:100%;
         Rectangle {
-            height:root.small ? 48px : root.compact ? 54px : 61px; background:white;
+            height:root.compact ? 53px : 61px;background:Theme.night ? Theme.bg : Theme.paper;
             HorizontalLayout {
-                padding-left:root.small ? 13px : root.narrow ? 18px : 29px; padding-right:root.small ? 10px : 20px;
+                padding-left:root.small ? 15px : 20px;padding-right:root.small ? 10px : 18px;spacing:root.small ? 5px : 11px;
                 HorizontalLayout {
-                    width:root.small ? 110px : root.narrow ? 145px : 169px; spacing:root.small ? 7px : 11px; alignment:start;
-                    Rectangle {width:root.brand-side; Image {source:root.brand;width:parent.width;height:parent.width;image-fit:contain;}}
-                    VerticalLayout {
-                        alignment:center;
-                        T {text:"墨流";height:root.small ? 23px : 28px;font-size:root.small ? 20px : 24px;font-weight:800;letter-spacing:2px;}
-                        T {text:"MOLIU";height:root.small ? 11px : 13px;font-family:"Segoe UI";font-size:root.small ? 9px : 10px;
-                            color:Theme.accent;letter-spacing:3.3px;font-weight:700;}
-                    }
+                    width:root.small ? 95px : 123px;spacing:10px;alignment:start;
+                    Rectangle {width:root.brand-side;Image {source:root.brand;width:parent.width;height:parent.width;image-fit:contain;}}
+                    T {text:"墨流";font-size:root.small ? 20px : 23px;font-weight:800;letter-spacing:1px;}
+                }
+                for title[i] in ["网络连接","用量分析","订阅用量"]: Nav {
+                    width:root.small ? 108px : 124px;title:title;
+                    symbol:["\u{e9d9}","\u{e9d2}","\u{e8c7}"][i];
+                    chosen:i==0 ? root.page==0 || root.page==2 : i==1 ? root.analytical : root.page==4;
+                    clicked=>{if !self.chosen {root.navigate([0,1,4][i]);}}
                 }
                 Rectangle {horizontal-stretch:1;}
-                HorizontalLayout {
-                    spacing:root.small ? 4px : root.narrow ? 9px : 24px;
-                    for i in 5: Nav {
-                        width:root.small ? 94px : root.narrow ? 103px : 117px;
-                        title:root.titles[i];compact:root.narrow;chosen:root.page==i;
-                        clicked=>{root.navigate(i);}
+                if root.preview && !root.small: Muted {text:"示例数据";font-size:Theme.compact;}
+                for i in 2: Rectangle {
+                    width:min(status-text.preferred-width + 21px,root.small ? 113px : root.narrow ? 133px : 196px);
+                    HorizontalLayout {
+                        spacing:7px;
+                        Dot {tone:(i==0 ? root.online : root.system-on) ? #17bb84 : Theme.tint(3);}
+                        status-text := T {text:i==0 ? root.status : root.sys-status;
+                            font-size:root.small ? min(Theme.secondary,14px) : Theme.secondary;
+                            color:status-hit.has-hover ? Theme.accent : Theme.gray;min-width:0px;}
                     }
+                    status-hit := TouchArea {mouse-cursor:pointer;clicked=>{root.preferences(1);}}
+                    accessible-role:button;accessible-label:status-text.text;accessible-action-default=>{root.preferences(1);}
                 }
-                Rectangle {horizontal-stretch:1;}
-                HorizontalLayout {
-                    width:root.small ? 150px : root.narrow ? 154px : 175px; alignment:end;spacing:root.narrow ? 7px : 20px;
-                    if root.preview: T {text:"示例数据";font-size:Theme.secondary;color:Theme.accent;}
-                    Nav {width:72px;title:"设置";settings:true;chosen:root.page==5;clicked=>{root.navigate(5);}}
+                Rectangle {
+                    width:38px;
+                    Nav {width:38px;symbol:Theme.night ? "\u{e706}" : "\u{e708}";
+                        accessible-label:Theme.night ? "切换到晴川" : "切换到夜航";
+                        clicked=>{if root.page==5 {root.night=!root.night;}else{root.switch-theme(!root.saved-night);}}}
+                    Tooltip {Rectangle {background:Theme.paper;width:176px;height:32px;
+                        Muted {horizontal-alignment:center;text:(root.page==5 ? "预览" : "切换到")+(Theme.night ? "晴川 · 亮色" : "夜航 · 暗色");}}}
                 }
+                Nav {width:root.small ? 38px : 83px;symbol:"\u{e713}";title:root.small ? "" : "设置";accessible-label:"设置";
+                    chosen:root.page==5;clicked=>{if root.page==5 {root.back();}else{root.preferences(0);}}}
             }
             Rule {y:parent.height - 1px;}
         }
-        HorizontalLayout {
-            height:root.small ? 43px : root.compact ? 48px : root.page>=4 ? 70px : 62px;
-            padding-left:root.margin + 8px;padding-right:root.margin + 8px;spacing:root.small ? 7px : 12px;
-            if root.page==0: HorizontalLayout {
-                spacing:root.small ? 3px : 7px;alignment:start;
-                Glyph {text:"\u{e71c}";font-size:19px;}
-                T {text:"走向";font-size:Theme.body;font-weight:550;width:root.small ? 38px : 53px;}
-                for name[i] in root.routes : Act {
-                    label:name;subtle:true;chosen:root.route==i;size:root.narrow ? Theme.secondary : Theme.body + 1px;
-                    clicked=>{
-                        if root.route!=i {root.watched-index=-1;}
-                        root.route=i;root.reset-query();
-                    }
-                }
-            }
-            if root.page==2: Search {
-                text<=>root.term;placeholder-text:"搜索应用、域名、节点或规则";width:root.narrow ? 307px : 365px;
-                edited(v)=>{root.reset-query();}
-            }
-            if root.page==3: Glyph {text:"\u{e787}";font-size:19px;}
-            if root.page>=1 && root.page<=3: Choice {
-                model:["今天","昨天","近 7 天","近 30 天","本月","自定义日期"];
-                current-index<=>root.range;width:145px;
-                selected(v)=>{root.reset-query();}
-            }
-            if root.page==3: T {text:root.dates;font-size:Theme.body;min-width:0px;horizontal-stretch:0;}
-            if root.page==4: Act {label:"重读本地订阅";symbol:"\u{e72c}";clicked=>{root.reconnect();}}
-            if root.page==5: Heading {symbol:"\u{e713}";label:"设置";size:Theme.heading + 3px;}
-            toolbar-space := Rectangle {
-                horizontal-stretch:1;
-                // 日期与采集状态优先，工具栏只在空间足够时展示晴川山水。
-                if root.page==3 && toolbar-space.width>215px: Rectangle {
-                    width:min(parent.width,parent.height*3.15);height:parent.height;
-                    Image {source:root.river;width:100%;height:100%;image-fit:cover;}
-                    Rectangle {background:@linear-gradient(90deg,Theme.bg 0%,#edf5fb00 16%,#edf5fb00 84%,Theme.bg 100%);}
-                    Rectangle {background:@linear-gradient(180deg,Theme.bg 0%,#edf5fb00 15%,#edf5fb00 80%,Theme.bg 100%);}
-                }
-            }
-            if root.page!=5: HorizontalLayout {
-                spacing:root.small ? 10px : 20px; alignment:end;horizontal-stretch:0;
-                for i in 2: Rectangle {
-                    width:min(label.preferred-width + 23px,root.small ? 128px : root.narrow ? 149px : 213px);
-                    HorizontalLayout {
-                        spacing:8px;
-                        Dot {tone:(i==0 ? root.online : root.system-on) ? #0fc879 : Theme.tint(3);}
-                        label := T {text:i==0 ? root.status : root.sys-status;font-size:root.small ? Theme.secondary : Theme.body;font-weight:550;min-width:0px;}
-                    }
-                    TouchArea {mouse-cursor:pointer; clicked=>{root.navigate(5);}}
-                }
-            }
-            if root.page==5: Act {label:"退出墨流";clicked=>{root.quit();}}
-        }
         VerticalLayout {
-            padding-left:root.margin;padding-right:root.margin; padding-bottom:root.compact ? 8px : 12px;
+            padding:root.margin;spacing:root.gap;
+            if root.page!=0: HorizontalLayout {
+                height:36px;spacing:root.small ? 10px : 14px;
+                if root.can-back: Act {plain:true;label:"‹ 返回";clicked=>{root.back();}}
+                Head {text:root.analytical ? "用量分析" : root.page==2 ? "网络连接" : root.page==4 ? "订阅用量" : "设置";
+                    horizontal-stretch:0;font-size:root.compact ? Theme.heading + 2px : Theme.heading + 5px;}
+                if root.page==2: Segments {width:121px;labels:["实时","记录"];current:1;
+                    choose(i)=>{if i==0 {root.navigate(0);}}}
+                if root.page<=3: Choice {
+                    model:["今天","昨天","近 7 天","近 30 天","本月","自定义日期"];
+                    current-index<=>root.range;width:138px;selected(v)=>{root.reset-query();}
+                }
+                if root.analytical && root.range!=5: Muted {text:root.dates;min-width:0px;}
+                if root.page==4: Act {label:"重读本地订阅";symbol:"\u{e72c}";clicked=>{root.reconnect();}}
+                Rectangle {horizontal-stretch:1;}
+                if root.page==5: Act {label:"退出墨流";clicked=>{root.quit();}}
+            }
+            if root.analytical: HorizontalLayout {
+                height:34px;spacing:8px;
+                Segments {labels:["应用","域名","节点","历史趋势"];current:root.page==3 ? 3 : root.group;
+                    width:root.small ? 302px : 361px;choose(i)=>{root.dimension(i);}}
+                Rectangle {horizontal-stretch:1;}
+                Routes {width:root.small ? 448px : 480px;selected:root.route;choose(i)=>{root.filter(i);}}
+            }
             if root.range==5 && root.page>=1 && root.page<=3: HorizontalLayout {
-                spacing:8px;height:44px;alignment:start;
+                spacing:8px;height:35px;alignment:start;
                 LineEdit {width:142px;height:34px;text<=>root.start-date;placeholder-text:"YYYY-MM-DD";}
                 Muted {text:"至";}
                 LineEdit {width:142px;height:34px;text<=>root.end-date;placeholder-text:"YYYY-MM-DD";}
                 Act {label:"查询";clicked=>{root.reset-query();}}
             }
-            if root.warning!="": T {height:31px;color:Theme.red;text:root.warning;}
+            if root.warning!="": T {height:26px;color:Theme.red;text:root.warning;}
             if !root.system-on && !root.system-pending && root.page<4: Rectangle {
-                height:44px;
-                Rectangle {
-                    height:38px;y:0px;background:#fff3dd;border-radius:7px;
-                    HorizontalLayout {padding-left:12px;padding-right:7px;spacing:9px;
-                        Glyph {text:"\u{e72e}";color:Theme.amber;font-size:16px;}
-                        T {text:"未开启系统采集，无法统计未经过 Clash 的流量。授权后随墨流自动启动。";font-size:Theme.secondary;color:#80430b;min-width:0px;}
-                        Act {plain:true;label:"授权并自动采集";clicked=>{root.authorize();}}
-                    }
+                height:36px;background:Theme.warning;border-radius:8px;
+                HorizontalLayout {padding-left:12px;padding-right:7px;spacing:8px;
+                    Glyph {text:"\u{e7ba}";color:Theme.amber;font-size:16px;}
+                    T {text:"未开启系统采集，无法统计新的「未经过 Clash」流量。";font-size:Theme.secondary;color:Theme.amber;min-width:0px;horizontal-stretch:1;}
+                    Act {plain:true;label:"查看采集选项";size:Theme.secondary;clicked=>{root.preferences(1);}}
+                    Act {plain:true;label:"授权并自动采集";size:Theme.secondary;clicked=>{root.authorize();}}
                 }
             }
-            if root.page==0 : VerticalLayout {
+            if root.page==0: HorizontalLayout {
                 spacing:root.gap;
-                Panel {
-                    height:min(358px,root.height*0.36);
-                    HorizontalLayout {
-                        padding:root.small ? 9px : 15px;spacing:root.small ? 8px : 12px;
-                        VerticalLayout {
-                            spacing:6px;
-                            LiveSummary {
-                                amounts:root.metrics; span<=>root.span;changed=>{root.update();}
-                            }
-                            Plot {plot:root.plot;x-labels:root.x-labels;y-labels:root.y-labels;hints:root.hints;vertical-stretch:1;}
-                        }
-                        if root.current-plan.active: VRule {}
-                        if root.current-plan.active: Rectangle {
-                            width:max(240px,parent.width*0.29);
-                            VerticalLayout {
-                                HorizontalLayout {
-                                    height:root.small ? 30px : 35px;
-                                    Head {text:root.current-plan.name;font-size:Theme.heading;min-width:0px;horizontal-stretch:1;}
-                                    Act {plain:true;label:"订阅详情  ›";clicked=>{root.navigate(4);}}
-                                }
-                                PlanBalance {plan:root.current-plan;}
-                                Landscape {art:root.river;vertical-stretch:1;min-height:0px;min-width:0px;}
-                            }
-                        }
+                left := Rectangle {
+                    width:parent.width*0.31;
+                    if root.selected=="": LiveOverview {
+                        metrics:root.metrics;plan:root.current-plan;river:root.river;span<=>root.span;
+                        plot:root.plot;x-labels:root.x-labels;y-labels:root.y-labels;hints:root.hints;
+                        changed=>{root.update();} plans=>{root.follow(4);}
+                        today=>{root.remember();root.page=1;root.group=0;root.term="";root.clear-scope();root.reset-query();}
+                        search=>{live.focus-search();}
+                    }
+                    if root.selected!="": ConnectionInfo {
+                        detail:root.detail;inactive:root.inactive;close=>{root.selected="";root.update();}
+                        records=>{root.pick(root.selected);}
+                        watch=>{root.preferences(2);root.watch=root.detail.host;}
                     }
                 }
-                Panel {
-                    vertical-stretch:1;
-                    VerticalLayout {
-                        padding-left:14px;padding-right:14px;padding-bottom:7px;
-                        HorizontalLayout {
-                            height:root.small ? 37px : root.compact ? 44px : 54px; spacing:13px;
-                            Heading {label:"当前占用";symbol:"\u{e81e}";size:root.small ? Theme.heading : Theme.heading + 4px;}
-                            if root.watched-index<0: Muted {text:"单击固定位置，双击查看连接";font-size:Theme.secondary;}
-                            if root.watched-index>=0: Act {plain:true;label:"取消固定";clicked=>{root.watched-index=-1;root.update();}}
-                            Rectangle {horizontal-stretch:1;}
-                            Act {label:"查看连接  ›";plain:true;clicked=>{
-                                if root.watched-index>=0 {root.pick(root.watched-row.key);}
-                                else {root.drill("",root.route);}
-                            }}
-                        }
-                        FlowTable {
-                            entries:root.entries;live:true;compact:root.compact;vertical-stretch:1;empty:"正在等待此类流量";
-                            selected:root.watched-index>=0 ? root.watched-row.key : "";
-                            sort-key:root.live-sort;sorted(s)=>{root.live-sort=s;root.update();}
-                            choose(item,i)=>{root.watch-connection(item,i);}
-                            open(key)=>{root.pick(key);}
+                live := LiveList {
+                    horizontal-stretch:1;items:root.entries;route:root.route;system-on:root.system-on;by-app:root.by-app;
+                    app:root.scope-app;selected:root.selected;term<=>root.term;scroll-y<=>root.scroll;
+                    sort-key:root.live-sort;held:root.watched-index>=0 ? root.watched-row.key : "";
+                    active-index:root.active-index;app-total:root.app-total;
+                    filter(i)=>{root.filter(i);}
+                    mode(grouped)=>{
+                        if root.by-app!=grouped {
+                            root.by-app=grouped;root.watched-index=-1;
+                            root.live-sort={column:Column.download,ascending:false};root.reset-query();
                         }
                     }
+                    sorted(s)=>{root.live-sort=s;root.update();}
+                    search=>{root.watched-index=-1;root.reset-query();}
+                    choose(item,i)=>{root.choose-row(item);}
+                    pin(item,i)=>{root.watch-connection(item,i);}
+                    clear-pin=>{root.watched-index=-1;root.update();}
+                    open(item)=>{root.trace(item);}
+                    records=>{root.records();}
+                    enter=>{root.open-row();}
+                    show-held=>{root.pick(root.watched-row.key);}
+                    back=>{root.back();}
+                    move(delta)=>{
+                        if !root.by-app && root.entries.length>0 {
+                            root.selected=root.entries[max(0,min(root.active-index+delta,root.entries.length - 1))].key;root.update();
+                        }
+                    }
+                    close=>{if root.selected!="" {root.selected="";root.update();}else if root.can-back {root.back();}}
                 }
             }
             if root.page==1: Usage {
-                amounts:root.summary;ranks:root.ranks;breakdown:root.breakdown;selected:root.selected;
+                amounts:root.summary;focused:root.focused-amounts;total:root.matched-total;
+                ranks:root.ranks;breakdown:root.breakdown;selected:root.selected;
                 group:root.group;term<=>root.term;rank-sort:root.rank-sort;breakdown-sort:root.breakdown-sort;
-                river:root.river;icon:root.focus-icon;has-icon:root.has-focus-icon;
-                group-changed(i)=>{root.group=i;root.selected="";root.term="";root.update();}
-                searched=>{root.selected="";root.update();}
-                choose(name)=>{root.selected=name;root.update();}
+                icon:root.focus-icon;has-icon:root.has-focus-icon;scroll-y<=>root.scroll;side-y<=>root.side-scroll;
+                searched=>{root.reset-query();}
+                choose(name)=>{root.selected=name;root.side-scroll=0px;root.update();}
                 sort-rank(s)=>{root.rank-sort=s;root.update();}
                 sort-breakdown(s)=>{root.breakdown-sort=s;root.update();}
-                drill(text,code)=>{root.drill(text,code);}
-            }
-            if root.page==2: VerticalLayout {
-                spacing:root.compact ? 9px : 14px;
-                Panel {
-                    height:root.range==5 ? 45px : root.compact ? 134px : min(245px,root.height*0.25);
-                    VerticalLayout {
-                        padding-left:root.small ? 10px : 24px; padding-right:root.small ? 8px : 16px; padding-bottom:4px;
-                        Summary {amounts:root.summary;compact:root.narrow;height:root.compact || root.range==5 ? 39px : 46px;}
-                        if root.range!=5: Plot {
-                            detail:true;vertical-stretch:1;plot:root.plot;x-labels:root.x-labels;y-labels:root.y-labels;hints:root.hints;
-                        }
-                    }
+                all=>{
+                    root.drill(root.group==0 ? root.selected : "",root.group==1 ? root.selected : "",
+                        root.group==2 ? root.selected : "",root.route);
                 }
-                Panel {
-                    vertical-stretch:1;
-                    VerticalLayout {
-                        padding-left:13px;padding-right:13px;padding-bottom:9px;
-                        HorizontalLayout {
-                            height:root.compact ? 42px : 54px; spacing:root.small ? 3px : 6px;
-                            for l[i] in root.routes: Act {
-                                label:l;subtle:true;chosen:root.route==i;size:root.small ? Theme.secondary : Theme.body;
-                                clicked=>{root.route=i;root.reset-query();}
-                            }
-                            Search {horizontal-stretch:1; min-width:0px;text<=>root.list-term;
-                                placeholder-text:"在结果中搜索"; edited(v)=>{root.reset-query();}}
-                            Choice {
-                                model:["按用量排序","按下载排序","按上传排序","按活动时间","按应用排序","按目标排序","按走向排序","按出口排序"];
-                                current-index<=>root.order;width:root.small ? 139px : 151px;
-                                selected(v)=>{root.arrange-detail({column:root.detail-fields[root.order],ascending:root.order>=4});}
-                            }
-                        }
-                        FlowTable {
-                            entries:root.entries;selected:root.selected;vertical-stretch:1;compact:root.compact;
-                            empty:root.term!="" || root.list-term!="" ? "没有匹配的连接" : "这段时间还没有记录";
-                            sort-key:root.detail-sort;sorted(s)=>{root.arrange-detail(s);}
-                            choose(item,i)=>{root.pick(item.key);}
-                        }
-                        if root.has-next || root.page-num>0 : HorizontalLayout {height:36px;spacing:8px;alignment:end;
-                            Act {label:"上一页";enabled:root.page-num>0;plain:true;clicked=>{root.page-num -= 1;root.selected="";root.update();}}
-                            Muted {text:"第 " + (root.page-num + 1) + " 页";}
-                            Act {label:"下一页";enabled:root.has-next;plain:true;clicked=>{root.page-num+=1;root.selected="";root.update();}}
-                        }
-                        if root.selected!="": Rectangle {
-                            height:root.compact ? 127px : 156px; border-radius:8px; background:@linear-gradient(90deg,#edf6ff 0%,#eff7ff 51%,#fff 73%);clip:true;
-                            Landscape {art:root.river;x:parent.width - self.width;y:parent.height - self.height;
-                                width:parent.width*(root.small ? 0.26 : 0.36);height:parent.height*0.81;opacity:0.82;horizontal-alignment:right;}
-                            VerticalLayout {
-                                padding-left:18px;padding-right:14px;alignment:center;spacing:root.compact ? 2px : 4px;
-                                HorizontalLayout {
-                                    height:34px;
-                                    Heading {label:"连接详情";symbol:"\u{e81e}";size:Theme.heading;}
-                                    Rectangle {horizontal-stretch:1;}
-                                    Act {label:"收起";plain:true;clicked=>{root.selected="";root.update();}}
+                drill(row)=>{
+                    root.drill(root.group==0 ? root.selected : root.group==1 ? row.address : "",
+                        root.group==1 ? root.selected : row.address,row.via,row.code);
+                }
+            }
+            if root.page==2: Panel {
+                vertical-stretch:1;
+                VerticalLayout {
+                    padding:root.compact ? 10px : 15px;spacing:root.compact ? 4px : 8px;
+                    HorizontalLayout {
+                        height:35px;spacing:10px;
+                        Search {text<=>root.term;placeholder-text:"搜索应用、域名、节点或规则";width:root.small ? 251px : 328px;edited(v)=>{root.reset-query();}}
+                        if !root.second-search: Act {label:"+ 条件";plain:true;clicked=>{root.second-search=true;}}
+                        if root.second-search: Search {min-width:0px;horizontal-stretch:1;text<=>root.list-term;
+                            placeholder-text:"在结果中搜索";edited(v)=>{root.reset-query();}}
+                        if root.second-search: Act {label:"移除";plain:true;size:Theme.secondary;clicked=>{root.second-search=false;root.list-term="";root.reset-query();}}
+                        if !root.second-search: Rectangle {horizontal-stretch:1;}
+                        Act {label:root.show-chart ? "收起趋势" : "用量趋势";size:Theme.secondary;clicked=>{root.show-chart=!root.show-chart;root.selected="";root.update();}}
+                        Act {label:"总用量"+(root.detail-sort.column==Column.total ? root.detail-sort.ascending ? " ↑":" ↓" : "");
+                            chosen:root.detail-sort.column==Column.total;size:Theme.secondary;
+                            clicked=>{root.arrange-detail({column:Column.total,ascending:root.detail-sort.column==Column.total && !root.detail-sort.ascending});}}
+                    }
+                    if root.scoped: HorizontalLayout {
+                        height:34px;spacing:6px;alignment:start;
+                        for text[i] in [root.scope-app,root.scope-host,root.scope-node]: Rectangle {
+                            width:text=="" ? 0px : min(204px,Theme.secondary*(text.character-count + 7));
+                            if text!="": Rectangle {
+                                background:Theme.selected;border-radius:7px;height:29px;
+                                HorizontalLayout {padding-left:7px;padding-right:6px;spacing:4px;
+                                    chip := T {text:["应用 · ","目标 · ","出口 · "][i]+text;
+                                        font-size:Theme.secondary;color:Theme.accent;min-width:0px;horizontal-stretch:1;}
+                                    Glyph {text:"\u{e711}";font-size:11px;width:14px;color:Theme.accent;}
                                 }
-                                T {text:root.detail.track;color:Theme.label-color(root.detail.code);
-                                    max-width:parent.width*(root.small ? 0.73 : 0.64);height:25px;font-weight:700;font-size:Theme.body + 1px;}
-                                T {text:root.detail.meta;max-width:parent.width*(root.small ? 0.73 : 0.64); height:21px;font-size:Theme.secondary;}
-                                Muted {text:root.detail.address;max-width:parent.width*(root.small ? 0.73 : 0.64);height:21px;}
-                                Muted {text:root.detail.name;max-width:parent.width*(root.small ? 0.73 : 0.64);height:21px;}
+                                TouchArea {mouse-cursor:pointer;clicked=>{
+                                    if i==0 {root.scope-app="";}else if i==1 {root.scope-host="";}else {root.scope-node="";}
+                                    root.scope-id="";root.reset-query();
+                                }}
                             }
+                        }
+                        if root.scope-id!="": Act {label:"仅此连接 ×";plain:true;size:Theme.secondary;clicked=>{root.scope-id="";root.reset-query();}}
+                    }
+                    HorizontalLayout {
+                        height:32px;spacing:4px;
+                        Routes {width:root.small ? 425px : 470px;selected:root.route;choose(i)=>{root.filter(i);}}
+                        Rectangle {horizontal-stretch:1;}
+                        if root.scoped || root.term!="" || root.list-term!="" || root.route!=0: Act {
+                            label:"清除筛选";plain:true;size:Theme.secondary;
+                            clicked=>{root.clear-scope();root.term="";root.list-term="";root.second-search=false;root.route=0;root.reset-query();}
+                        }
+                        T {text:"合计  "+root.matched-total;font-weight:650;font-size:Theme.body;color:Theme.accent;}
+                    }
+                    Summary {amounts:root.summary;compact:root.narrow;height:root.compact ? 29px : 40px;}
+                    if root.show-chart: Plot {
+                        height:root.compact ? 100px : min(220px,root.height*0.19);
+                        detail:true;plot:root.plot;x-labels:root.x-labels;y-labels:root.y-labels;hints:root.hints;
+                    }
+                    FlowTable {
+                        entries:root.entries;selected:root.selected;vertical-stretch:1;compact:root.compact;
+                        scroll-y<=>root.scroll;
+                        empty:root.scoped || root.term!="" || root.list-term!="" ? "没有匹配的连接" : "这段时间还没有记录";
+                        sort-key:root.detail-sort;sorted(s)=>{root.arrange-detail(s);}
+                        choose(item,i)=>{root.show-chart=false;root.pick(item.key);}
+                    }
+                    if root.has-next || root.page-num>0 : HorizontalLayout {height:33px;spacing:8px;alignment:end;
+                        Act {label:"上一页";enabled:root.page-num>0;plain:true;clicked=>{root.page-num -= 1;root.selected="";root.scroll=0px;root.update();}}
+                        Muted {text:"第 " + (root.page-num + 1) + " 页";}
+                        Act {label:"下一页";enabled:root.has-next;plain:true;clicked=>{root.page-num+=1;root.selected="";root.scroll=0px;root.update();}}
+                    }
+                    if root.selected!="" && root.detail.app!="": Rectangle {
+                        height:root.compact ? 133px : 153px;border-radius:10px;background:Theme.header;
+                        VerticalLayout {padding-left:14px;padding-right:14px;spacing:2px;alignment:center;
+                            HorizontalLayout {
+                                height:34px;
+                                Head {text:"连接详情";font-size:Theme.heading;horizontal-stretch:0;}
+                                Rectangle {horizontal-stretch:1;}
+                                if root.detail.code!=3 && root.detail.host!="": Act {label:"关注域名走向";plain:true;size:Theme.secondary;
+                                    clicked=>{root.preferences(2);root.watch=root.detail.host;}}
+                                Act {label:"收起";plain:true;clicked=>{root.selected="";root.update();}}
+                            }
+                            T {text:root.detail.app+"    →    "+root.detail.chain+"    →    "+root.detail.target;min-width:0px;
+                                height:25px;font-weight:700;color:Theme.label-color(root.detail.code);}
+                            Muted {text:"命中规则   "+root.detail.rule+"       协议   "+root.detail.protocol+"       IP   "+root.detail.ip;min-width:0px;height:21px;}
+                            Muted {text:"开始   "+root.detail.start+"      最后活动   "+root.detail.last+"      活动跨度   "+root.detail.elapsed;min-width:0px;height:21px;}
+                            Muted {text:root.detail.path;min-width:0px;height:21px;}
                         }
                     }
                 }
             }
             if root.page==3: History {
-                amounts:root.summary;periods:root.periods;sort-key:root.history-sort;
+                amounts:root.summary;periods:root.periods;sort-key:root.history-sort;scroll-y<=>root.scroll;
                 plot:root.plot;x-labels:root.x-labels;y-labels:root.y-labels;hints:root.hints;
-                hourly:root.range==0 || root.range==1;
-                sorted(s)=>{root.history-sort=s;root.update();}
+                hourly:root.range==0 || root.range==1 || (root.range==5 && root.start-date==root.end-date);
+                sorted(s)=>{root.history-sort=s;root.update();} day(date)=>{root.day(date);}
             }
             if root.page==4: VerticalLayout {
-                Muted {height:37px;text:"余量按最近一次服务商数据，减去之后记录的本机代理用量估算。其他设备、倍率和离线用量以服务商为准。";font-size:Theme.secondary;}
+                Muted {height:25px;text:"余量按最近一次服务商数据，减去之后记录的本机代理用量估算。其他设备、倍率和离线用量以服务商为准。";font-size:Theme.secondary;}
                 list := Rectangle {
                     vertical-stretch:1;
                     if root.plans.length==0 : Muted {text:root.plan-error!="" ? root.plan-error : "未找到远程订阅";horizontal-alignment:center;}
@@ -382,20 +488,40 @@ export component Desktop inherits Window {
                     }
                 }
                 Rule {}
-                HorizontalLayout {height:42px; spacing:8px;
-                    Muted {text:root.auto-check ? "当前订阅每 15 分钟自动校准" : "自动校准已关闭，可手动校准或在设置中开启";font-size:Theme.secondary;}
-                    Act {label:"校准设置  ›";plain:true;clicked=>{root.navigate(5);}}
+                HorizontalLayout {height:34px; spacing:8px;
+                    Muted {text:root.saved-auto-check ? "当前订阅每 15 分钟自动校准" : "自动校准已关闭，可手动校准或在设置中开启";font-size:Theme.secondary;}
+                    Act {label:"校准设置  ›";plain:true;clicked=>{root.preferences(3);}}
                 }
             }
             if root.page==5: Settings {
                 online:root.online;system-on:root.system-on;status:root.status;transport:root.transport;sys-status:root.sys-status;
                 system-pending:root.system-pending;system-auto:root.system-auto;system-note:root.system-note;
-                river:root.river;monthly:root.monthly;form-notice:root.form-notice;font-px<=>root.font-px;
+                monthly:root.monthly;form-notice:root.form-notice;font-px<=>root.font-px;
+                section<=>root.section;night<=>root.night;
                 auto-launch<=>root.auto-launch;keep-tray<=>root.keep-tray;auto-check<=>root.auto-check;
                 budget<=>root.budget;spike<=>root.spike;watch<=>root.watch;retention<=>root.retention;confirming<=>root.confirming;
                 reconnect=>{root.reconnect();} authorize=>{root.authorize();}
                 authorize-once=>{root.authorize-once();} revoke=>{root.revoke();}
                 clear-data=>{root.clear-data();} save=>{root.save();}
+            }
+        }
+    }
+    if root.pending-page!=-1: Rectangle {
+        background:#081c3b55;
+        TouchArea {}
+        Panel {
+            width:404px;height:157px;
+            VerticalLayout {padding:19px;spacing:10px;
+                Head {text:"设置尚未保存";}
+                Muted {text:"离开将放弃本次修改，保留上次保存的设置。";}
+                HorizontalLayout {alignment:end;spacing:10px;
+                    Act {label:"继续编辑";clicked=>{root.pending-page=-1;}}
+                    Act {label:"放弃修改";primary:true;clicked=>{
+                        root.reset-form();
+                        if root.pending-page==-2 {root.back();}else{root.navigate(root.pending-page);}
+                        root.pending-page=-1;
+                    }}
+                }
             }
         }
     }

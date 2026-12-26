@@ -14,12 +14,23 @@ pub struct Query {
     pub term: String,
     pub list_term: String,
     pub filter: i32,
+    pub scope: Scope,
     pub sort: SortKey,
     pub offset: i32,
+}
+/// 来源页提供的字段需精确匹配，不能与两个模糊搜索词混用。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Scope {
+    pub app: String,
+    pub host: String,
+    pub node: String,
+    pub id: String,
 }
 #[derive(Clone, Default)]
 pub struct Report {
     pub totals: Totals,
+    pub matched: Totals,
+    pub days: Vec<String>,
     pub rows: Vec<Flow>,
     pub points: Vec<Totals>,
     pub labels: Vec<String>,
@@ -53,9 +64,19 @@ impl From<UiFontSize> for i32 {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Appearance {
+    #[default]
+    #[serde(rename = "qingchuan")]
+    Qingchuan,
+    #[serde(rename = "night")]
+    Night,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Settings {
+    pub appearance: Appearance,
     pub font_size: UiFontSize,
     pub auto: bool,
     pub retention: i32,
@@ -67,6 +88,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            appearance: Appearance::default(),
             font_size: UiFontSize::default(),
             auto: false,
             retention: 30,
@@ -259,17 +281,53 @@ pub fn report(db: &Connection, q: &Query, t: i64) -> Result<Report> {
         ((end - first) / 3600) as usize
     };
     let mut points = vec![Totals::default(); count];
-    if q.page == 3 || q.page == 2 {
-        let mut s=db.prepare_cached("SELECT (bucket-?1)/?3,route,sum(up),sum(down) FROM traffic WHERE bucket>=?1 AND bucket<?2 GROUP BY 1,2")?;
-        let mut cursor = s.query(params![first, end, step])?;
+    // 趋势和分页列表复用同一组查询条件。全时段 totals 仍供既有统计使用。
+    let detail = q.page == 2;
+    let term = q.term.trim().to_lowercase();
+    let second = q.list_term.trim().to_lowercase();
+    let mut predicate = String::from("bucket>=?1 AND bucket<?2");
+    let mut args: Vec<&dyn rusqlite::ToSql> = vec![&first, &end];
+    if q.filter != 0 {
+        predicate.push_str(" AND route=?");
+        args.push(&q.filter);
+    }
+    if detail {
+        for (column, value) in [
+            ("app", &q.scope.app),
+            ("host", &q.scope.host),
+            ("node", &q.scope.node),
+            ("id", &q.scope.id),
+        ] {
+            if !value.is_empty() {
+                predicate.push_str(&format!(" AND {column}=?"));
+                args.push(value);
+            }
+        }
+        // 搜索词按字面匹配，两个条件取交集。只在有搜索时拼接字段，避免全量查询额外开销。
+        let fields = "lower(app || char(10) || host || char(10) || node || char(10) || ip || char(10) || rule || char(10) || chain || char(10) || protocol || char(10) || path || char(10) || port)";
+        for value in [&term, &second] {
+            if !value.is_empty() {
+                predicate.push_str(&format!(" AND instr({fields},?)>0"));
+                args.push(value);
+            }
+        }
+    }
+    if q.page == 3 || detail {
+        // step 只取本函数内固定的分桶秒数。分组在分页之前完成，翻页不会改变筛选合计。
+        let mut s = db.prepare_cached(&format!(
+            "SELECT (bucket-?1)/{step},route,sum(up),sum(down) FROM traffic WHERE {predicate} GROUP BY 1,2"
+        ))?;
+        let mut cursor = s.query(args.as_slice())?;
         while let Some(row) = cursor.next()? {
             let i = row.get::<_, i64>(0)? as usize;
             let idx = Route::from_code(row.get(1)?).index();
+            let amount = Bytes {
+                up: row.get::<_, i64>(2)? as u64,
+                down: row.get::<_, i64>(3)? as u64,
+            };
+            result.matched[idx] += amount;
             if let Some(pt) = points.get_mut(i) {
-                pt[idx] = Bytes {
-                    up: row.get::<_, i64>(2)? as u64,
-                    down: row.get::<_, i64>(3)? as u64,
-                };
+                pt[idx] = amount;
             }
         }
         result.labels = (0..count)
@@ -281,9 +339,13 @@ pub fn report(db: &Connection, q: &Query, t: i64) -> Result<Report> {
             })
             .collect();
         result.points = points;
+        if days > 1 {
+            result.days = (0..count)
+                .map(|i| datetime(first + step * i as i64, "%Y-%m-%d"))
+                .collect();
+        }
     }
-    if q.page == 1 || q.page == 2 {
-        let detail = q.page == 2;
+    if q.page == 1 || detail {
         let grouping = if detail {
             "id,route,node"
         } else {
@@ -300,56 +362,44 @@ pub fn report(db: &Connection, q: &Query, t: i64) -> Result<Report> {
             _ => "sum(down)+sum(up)",
         };
         let direction = if q.sort.ascending { "ASC" } else { "DESC" };
-        // 两个条件取交集。对整个日期范围筛选、排序以后再分页，行数相等时保证翻页顺序稳定。
-        let fields = "lower(app || char(10) || host || char(10) || node || char(10) || ip || char(10) || rule || char(10) || chain || char(10) || protocol || char(10) || path || char(10) || port)";
-        // 排序和分组只来自内部固定枚举。用户输入按字面值查找，不作为 SQL 模式。
-        let sql=format!("SELECT id,route,app,path,host,ip,port,protocol,node,chain,rule,sum(up),sum(down),min(start),max(last)
-          FROM traffic WHERE bucket>=?1 AND bucket<?2 AND (?3=0 OR route=?3)
-          AND (?4='' OR instr({fields},?4)>0)
-          AND (?5='' OR instr({fields},?5)>0)
-          GROUP BY {grouping} ORDER BY {sort} {direction},id,route,node LIMIT ?6 OFFSET ?7");
+        // 排序和分组只来自内部固定枚举，记录量相等时保持稳定的分页次序。
+        let sql = format!("SELECT id,route,app,path,host,ip,port,protocol,node,chain,rule,sum(up),sum(down),min(start),max(last)
+          FROM traffic WHERE {predicate}
+          GROUP BY {grouping} ORDER BY {sort} {direction},id,route,node LIMIT ? OFFSET ?");
         let mut stmt = db.prepare_cached(&sql)?;
-        let cursor = stmt.query_map(
-            params![
-                first,
-                end,
-                if detail { q.filter } else { 0 },
-                if detail {
-                    q.term.trim().to_lowercase()
-                } else {
-                    String::new()
+        let limit = if detail { 101 } else { -1 };
+        let offset = if detail {
+            i64::from(q.offset.max(0)) * 100
+        } else {
+            0
+        };
+        args.push(&limit);
+        args.push(&offset);
+        let cursor = stmt.query_map(args.as_slice(), |r| {
+            Ok(Flow {
+                id: r.get(0)?,
+                route: Route::from_code(r.get(1)?),
+                app: r.get(2)?,
+                path: r.get(3)?,
+                host: r.get(4)?,
+                ip: r.get(5)?,
+                port: r.get(6)?,
+                protocol: r.get(7)?,
+                node: r.get(8)?,
+                chain: r.get(9)?,
+                rule: r.get(10)?,
+                bytes: Bytes {
+                    up: r.get::<_, i64>(11)? as u64,
+                    down: r.get::<_, i64>(12)? as u64,
                 },
-                if detail {
-                    q.list_term.trim().to_lowercase()
-                } else {
-                    String::new()
-                },
-                if detail { 101 } else { -1 },
-                if detail { q.offset.max(0) * 100 } else { 0 }
-            ],
-            |r| {
-                Ok(Flow {
-                    id: r.get(0)?,
-                    route: Route::from_code(r.get(1)?),
-                    app: r.get(2)?,
-                    path: r.get(3)?,
-                    host: r.get(4)?,
-                    ip: r.get(5)?,
-                    port: r.get(6)?,
-                    protocol: r.get(7)?,
-                    node: r.get(8)?,
-                    chain: r.get(9)?,
-                    rule: r.get(10)?,
-                    bytes: Bytes {
-                        up: r.get::<_, i64>(11)? as u64,
-                        down: r.get::<_, i64>(12)? as u64,
-                    },
-                    start: r.get(13)?,
-                    last: r.get(14)?,
-                })
-            },
-        )?;
+                start: r.get(13)?,
+                last: r.get(14)?,
+            })
+        })?;
         result.rows = cursor.collect::<rusqlite::Result<Vec<_>>>()?;
+        if !detail {
+            result.matched = sum(&result.rows);
+        }
         if detail && result.rows.len() > 100 {
             result.rows.pop();
             result.next = true;
@@ -367,6 +417,8 @@ mod tests {
         db.execute("INSERT INTO preferences VALUES(1,?)", [r#"{"retention":90,"tray":false,"auto":true,"budget":55,"watch":"example.org","spike":8}"#]).unwrap();
         let mut settings = Settings::load(&db).unwrap();
         assert_eq!(settings.font_size, UiFontSize::Standard);
+        assert_eq!(settings.appearance, Appearance::Qingchuan);
+        settings.appearance = Appearance::Night;
         for px in [13, 14, 16, 18] {
             settings.font_size = UiFontSize::from(px);
             settings.save(&db).unwrap();
@@ -435,6 +487,12 @@ mod tests {
         q.offset = 1;
         let next = report(&db, &q, t).unwrap();
         assert_eq!(next.rows.len(), 5);
+        assert_eq!(next.matched, page.matched);
+        assert_eq!(
+            page.matched[0].total(),
+            rows[..105].iter().map(|r| r.bytes.total()).sum::<u64>()
+        );
+        assert_eq!(page.matched[1].total(), 0);
         assert_eq!(next.rows[4].id, "conn-001");
         q.offset = 0;
         q.list_term = " ALPHA-001 ".into();
@@ -442,6 +500,11 @@ mod tests {
         assert_eq!(matches.rows.len(), 1);
         assert_eq!(matches.rows[0].id, "conn-001");
         assert_eq!(matches.totals, page.totals);
+        assert_eq!(matches.matched[0], rows[0].bytes);
+        assert_eq!(
+            matches.points.iter().map(|p| p[0].total()).sum::<u64>(),
+            rows[0].bytes.total()
+        );
         q.list_term = "%".into();
         assert!(report(&db, &q, t).unwrap().rows.is_empty());
         q.list_term = "8443".into();
@@ -453,6 +516,69 @@ mod tests {
         assert_eq!(report(&db, &q, t).unwrap().rows[0].id, "conn-105");
     }
 
+    #[test]
+    fn exact_scope_keeps_the_origin_and_recomputes_filtered_totals() {
+        let t = now();
+        let mut db = open(true).unwrap();
+        let base = Flow {
+            app: "Chrome".into(),
+            host: "github.com".into(),
+            node: "香港 01".into(),
+            route: Route::Proxy,
+            id: "a".into(),
+            bytes: Bytes { down: 82, up: 5 },
+            start: t,
+            last: t,
+            ..Default::default()
+        };
+        let rows = [
+            base.clone(),
+            Flow {
+                id: "b".into(),
+                app: "Code".into(),
+                bytes: Bytes { down: 530, up: 50 },
+                ..base.clone()
+            },
+            Flow {
+                id: "c".into(),
+                host: "api.github.com".into(),
+                ..base.clone()
+            },
+            Flow {
+                id: "d".into(),
+                node: "香港 02".into(),
+                ..base.clone()
+            },
+            Flow {
+                id: "a".into(),
+                node: "日本 03".into(),
+                ..base.clone()
+            },
+        ];
+        record(&mut db, t, &rows, &Subscriptions::default()).unwrap();
+        let mut q = Query {
+            page: 2,
+            filter: 1,
+            scope: Scope {
+                app: base.app,
+                host: base.host,
+                node: base.node,
+                id: String::new(),
+            },
+            ..Default::default()
+        };
+        let focused = report(&db, &q, t).unwrap();
+        assert_eq!(focused.rows.len(), 1);
+        assert_eq!(focused.matched[0].total(), 87);
+        q.scope.app.clear();
+        let both = report(&db, &q, t).unwrap();
+        assert_eq!(both.matched[0].total(), 667);
+        assert_eq!(both.rows.len(), 2);
+        q.scope.id = "a".into();
+        assert_eq!(report(&db, &q, t).unwrap().matched[0].total(), 87);
+        q.list_term = "Code".into();
+        assert_eq!(report(&db, &q, t).unwrap().matched, Totals::default());
+    }
     #[test]
     fn persistence_ranges_and_filter() {
         let mut db = open(true).unwrap();

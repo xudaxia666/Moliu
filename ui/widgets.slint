@@ -1,16 +1,24 @@
 import { ListView, ComboBox, LineEdit } from "std-widgets.slint";
 
+export struct Badge { letter: string, tint: color }
+
 export struct Entry {
-    key: string, name: string, address: string, code: int, via: string, down: string, up: string,
-    stamp: string, meta: string, track: string, icon: image, has-icon: bool,
+    key: string, id: string, name: string, address: string, code: int, via: string, down: string, up: string,
+    stamp: string, icon: image, has-icon: bool, badge: Badge,
+    proxy: float, direct: float, outside: float, unknown: float,
+}
+export struct Inspector {
+    key: string,
+    app: string, host: string, target: string, code: int, chain: string, rule: string, protocol: string,
+    ip: string, start: string, last: string, elapsed: string, path: string,
 }
 export struct Rank {
-    name:string, a:string, b:string, c:string, x:float, y:float, z:float,
+    name:string, total:string, x:float, y:float, z:float, badge:Badge,
     other:float, icon:image, has-icon:bool
 }
 export struct Stat { title:string, amount:string, unit:string, code:int, fraction:float }
-export struct Period { label:string, values:[Stat] }
-export enum Column { total, download, upload, last, name, address, route, node, proxy, direct, outside, unknown, time }
+export struct Period { label:string, date:string, values:[Stat] }
+export enum Column { total, download, upload, last, name, address, route, node, proxy, direct, outside, unknown, time, count }
 export struct SortKey { column:Column, ascending:bool }
 export struct PlanInfo {
     key:string, name:string, url:string, active:bool, usage:string, left:string,
@@ -25,34 +33,42 @@ export global Theme {
     out property <length> heading:body + 2px;
     out property <length> compact:font-px==13 ? 11px : font-px==14 ? 12px : font-px==16 ? 13px : 14px;
 
-    out property <color> ink:#0c1831;
-    out property <color> gray:#435775;
-    out property <color> muted:#637698;
-    out property <color> red:#c33128;
-    out property <color> line:#dae4f0;
-    out property <color> border:#bdcde2;
-    out property <color> accent:#075ce6;
-    out property <color> hover:#eff6ff;
-    out property <color> selected:#dfedff;
-    out property <color> track:#dce5ef;
-    out property <color> bg:#edf5fb;
-    out property <color> header:#eaf2fc;
-    out property <color> success:#00875b;
-    out property <color> amber:#aa5605;
-    // 图例、占比条与曲线同色，浅色背景上的文字另用深色。
+    in-out property <bool> night:false;
+    out property <color> ink:night ? #f0f6fc : #17263c;
+    out property <color> gray:night ? #c1cfe1 : #435775;
+    out property <color> muted:night ? #9aacc2 : #5c7089;
+    out property <color> red:night ? #ff918a : #bd3528;
+    out property <color> line:night ? #26364a : #e1eaf4;
+    out property <color> border:night ? #3a4e68 : #cddbeb;
+    out property <color> accent:night ? #68e3c1 : #145fd6;
+    out property <color> on-accent:night ? #10342d : white;
+    out property <color> hover:night ? #1d2d43 : #f0f6ff;
+    out property <color> selected:night ? #1c3940 : #e6f0ff;
+    out property <color> track:night ? #30435a : #e1ebf7;
+    out property <color> bg:night ? #0c1421 : #f0f5fb;
+    out property <color> paper:night ? #141f2f : white;
+    out property <color> header:night ? #1b293b : #f3f7fc;
+    out property <color> success:night ? #4ddaaf : #00875b;
+    out property <color> amber:night ? #f5b75f : #a6590b;
+    out property <color> warning:night ? #392e24 : #fff3dd;
+    out property <color> down:night ? #60e3c0 : #1462d9;
+    out property <color> up:night ? #85afff : #008767;
+    // 走向颜色与统计曲线保持一致，速率的收发方向独立用色。
     public pure function tint(code:int)->color {
-        return code == 1 ? #1b87ff : code == 2 ? #11c993 : code == 3 ? #ffa53f : #a090ee;
+        return code==1 ? (night ? #639dff : #2581f8) : code==2 ? (night ? #48d1ae : #0fb98b) :
+            code==3 ? (night ? #f5b75f : #eb952f) : (night ? #b399f5 : #977cea);
     }
     public pure function label-color(code:int)->color {
-        return code == 1 ? accent : code == 2 ? success : code == 3 ? amber : #7557bf;
+        return night ? (code==1 ? #85afff : tint(code)) :
+            code==1 ? accent : code==2 ? success : code==3 ? amber : #7557bf;
     }
     public pure function caption(code:int)->string {
         return code == 1 ? "代理" : code == 2 ? "Clash 直连" : code == 3 ? "未经过 Clash" : "待确认";
     }
 }
 export component Panel inherits Rectangle {
-    background:white;
-    border-radius:12px;
+    background:Theme.paper;
+    border-radius:14px;
 }
 export component Landscape inherits Image {
     in property <image> art;
@@ -69,7 +85,7 @@ export component T inherits Text {
     if root.preferred-width > root.width && root.width > 0px : Tooltip {
         Rectangle {
             width:min(480px, root.preferred-width + 24px);
-            background:white;border-color:Theme.border;border-width:1px;
+            background:Theme.paper;border-color:Theme.border;border-width:1px;
             border-radius:5px;
             VerticalLayout {
                 padding-left:10px;padding-right:10px;padding-top:7px;padding-bottom:7px;
@@ -117,9 +133,9 @@ export component SortHeader inherits Rectangle {
         T { text:root.label;min-width:0px;font-size:root.size;
             color:root.active || hit.has-hover ? Theme.accent : Theme.ink;
             font-weight:root.active ? 700 : 500; }
-        T { text: root.active ? (root.sort-key.ascending ? "↑" : "↓") : "↕";
+        T { text: root.active ? (root.sort-key.ascending ? "↑" : "↓") : (hit.has-hover ? "↕" : "");
             color:root.active || hit.has-hover ? Theme.accent : Theme.muted;
-            font-size:13px;width:12px;horizontal-alignment:center;
+            font-size:13px;width:root.active || hit.has-hover ? 12px : 0px;horizontal-alignment:center;
         }
     }
     hit := TouchArea {mouse-cursor:pointer;clicked=>{root.toggle();}}
@@ -161,18 +177,27 @@ export component Act inherits Rectangle {
     in property <length> size:Theme.body;
     callback clicked();
     min-height:33px;
+    private property <bool> focused:focus.has-focus;
+    focus := FocusScope {
+        enabled:root.enabled;
+        key-pressed(e) => {
+            if e.text==" " || e.text==Key.Return {root.clicked();return accept;}
+            return reject;
+        }
+    }
     width:inner.preferred-width + (root.plain ? 12px : root.subtle ? 20px : 26px) + (root.symbol=="" ? 0px : 26px);
     Rectangle {
-        height:33px; border-radius:6px;
-        border-width:root.chosen || root.plain || root.subtle ? 0px : 1px;
-        border-color:root.danger ? #ee7d74 : root.primary ? Theme.accent : Theme.border;
-        background: root.primary ? (root.danger ? Theme.red : area.has-hover ? #004dc6 : Theme.accent) :
-            root.chosen ? Theme.selected : area.has-hover && root.enabled ? (root.danger ? #fff0ed : Theme.hover) :
-            root.subtle || root.plain ? transparent : white;
+        height:32px; border-radius:8px;
+        border-width:root.focused ? 1px : root.chosen || root.plain || root.subtle ? 0px : 1px;
+        border-color:root.focused ? Theme.accent : root.danger ? #ee7d74 : root.primary ? Theme.accent : Theme.border;
+        background: root.primary ? (root.danger ? #c33126 : area.has-hover ? Theme.accent.darker(10%) : Theme.accent) :
+            root.chosen ? Theme.selected : area.has-hover && root.enabled ? (root.danger ? Theme.warning : Theme.hover) :
+            root.subtle || root.plain ? transparent : Theme.paper;
+        animate background {duration:100ms;}
         opacity:root.enabled ? 1.0 : 0.53;
         if root.symbol!="": Glyph {x:11px;text:root.symbol;}
         inner := T {x:root.symbol=="" ? 0px : 26px;width:parent.width - self.x;text:root.label;horizontal-alignment:center; font-size:root.size;
-            color:root.primary ? white : root.danger ? Theme.red : root.chosen || root.plain ? Theme.accent : Theme.ink;
+            color:root.primary ? (root.danger ? white : Theme.on-accent) : root.danger ? Theme.red : root.chosen || root.plain ? Theme.accent : Theme.ink;
             font-weight:root.chosen || root.primary ? 650 : 500;
         }
     }
@@ -188,44 +213,113 @@ export component Choice inherits Rectangle {
     callback selected(string);
     min-height:34px;
     box := ComboBox {height:34px; width:100%; current-index<=>root.current-index;model:root.model;selected(v)=>{root.selected(v);}}
-    if !box.has-focus: Rectangle {height:34px;border-radius:4px;border-width:1px;border-color:Theme.border;}
+    if !box.has-focus: Rectangle {height:34px;border-radius:7px;border-width:1px;border-color:Theme.border;}
 }
 export component Search inherits Rectangle {
     in-out property <string> text;
     in property <string> placeholder-text;
     callback edited(string);
     min-height:34px;
+    public function activate(){ input.focus(); }
     input := LineEdit {
-        height:34px; width:100%;text<=>root.text;
+        font-size:min(Theme.body,15px);
+        x:0px;height:34px; width:root.text=="" ? parent.width : parent.width - 27px;text<=>root.text;
         placeholder-text:root.text=="" && !self.has-focus ? "      " + root.placeholder-text : root.placeholder-text;
         edited(v)=>{root.edited(v);}
     }
-    if !input.has-focus: Rectangle {height:34px;border-radius:4px;border-width:1px;border-color:Theme.border;}
+    if root.text!="": Rectangle {
+        x:parent.width - 27px;width:27px;height:32px;
+        Glyph {text:"\u{e711}";color:reset.has-hover ? Theme.accent : Theme.muted;font-size:12px;}
+        reset := TouchArea {mouse-cursor:pointer;clicked=>{root.text="";root.edited("");input.focus();}}
+    }
+    if !input.has-focus && root.text=="": Rectangle {height:34px;border-radius:7px;border-width:1px;border-color:Theme.border;}
     if root.text=="" && !input.has-focus: Glyph {x:8px;font-size:15px;text:"\u{e721}";color:Theme.gray;}
 }
 export component Nav inherits Rectangle {
     in property <string> title;
-    in property <bool> settings;
+    in property <string> symbol;
     in property <bool> chosen;
-    in property <bool> compact;
     callback clicked();
-    background:area.has-hover ? Theme.hover : transparent;
-    HorizontalLayout {
-        alignment:center;spacing:8px;
-        if root.settings: Glyph { text:"\u{e713}";color:root.chosen ? Theme.accent : Theme.ink; font-size:19px;}
-        T {text:root.title; color:root.chosen ? Theme.accent : Theme.ink;
-           font-size:root.settings ? Theme.body : root.compact ? Theme.heading : Theme.body + 4px;font-weight:root.chosen ? 700 : 550;}
+    Rectangle {
+        height:36px;
+        background:root.chosen ? Theme.selected : area.has-hover ? Theme.hover : transparent;
+        border-radius:9px;
+        border-width:focus.has-focus ? 1px : 0px;border-color:Theme.accent;
+        HorizontalLayout {
+            alignment:center;spacing:6px;
+            Glyph {text:root.symbol;color:root.chosen ? Theme.accent : Theme.gray;font-size:17px;}
+            if root.title!="": T {text:root.title; color:root.chosen ? Theme.accent : Theme.ink;
+               font-size:min(Theme.body,16px);font-weight:root.chosen ? 700 : 500;}
+        }
     }
-    if root.chosen: Rectangle {
-        y:parent.height - 4px; width:root.width*0.84;
-        height:3px; background:Theme.accent;border-radius:1.5px;
-    }
-    area := TouchArea {mouse-cursor:pointer; clicked=>{root.clicked();}}
+    focus := FocusScope {key-pressed(e)=>{
+        if e.text==" " || e.text==Key.Return {root.clicked();return accept;}
+        return reject;
+    }}
+    area := TouchArea {mouse-cursor:pointer;clicked=>{root.clicked();}}
     accessible-role:button;accessible-label:root.title;accessible-action-default=>{root.clicked();}
 }
+
+export component Segments inherits Rectangle {
+    in property <[string]> labels;
+    in property <int> current;
+    in property <length> size:Theme.secondary;
+    callback choose(int);
+    height:33px;
+    border-radius:9px;background:Theme.header;
+    HorizontalLayout {
+        padding:3px;
+        for label[i] in root.labels : Rectangle {
+            width:(root.width - 6px)/max(1,root.labels.length);
+            background:root.current==i ? (Theme.night ? #2a4153 : Theme.paper) :
+                tap.has-hover ? Theme.hover : transparent;
+            border-radius:7px; border-width:focus.has-focus ? 1px : 0px;border-color:Theme.accent;
+            T {text:label;color:root.current==i ? Theme.accent : Theme.gray;
+                font-size:root.size;font-weight:root.current==i ? 650 : 450;horizontal-alignment:center;}
+            accessible-role:radio-button;accessible-label:label;accessible-checked:root.current==i;
+            accessible-action-default=>{root.choose(i);}
+            focus := FocusScope {key-pressed(e)=>{
+                if e.text==" " || e.text==Key.Return {root.choose(i);return accept;}
+                if e.text==Key.LeftArrow || e.text==Key.RightArrow {
+                    root.choose(max(0,min(root.labels.length - 1,root.current+(e.text==Key.RightArrow ? 1 : -1))));return accept;
+                }
+                return reject;
+            }}
+            tap := TouchArea {mouse-cursor:pointer;clicked=>{root.choose(i);}}
+        }
+    }
+}
+
 export component Dot inherits Rectangle {
     in property <color> tone;
-    width:10px;border-radius:5px; Rectangle {width:10px;height:10px;border-radius:root.border-radius;background:root.tone;}
+    width:8px;border-radius:4px; Rectangle {width:8px;height:8px;border-radius:root.border-radius;background:root.tone;}
+}
+export component Routes inherits Rectangle {
+    in property <int> selected;
+    callback choose(int);
+    height:31px;
+    HorizontalLayout {
+        spacing:3px;alignment:start;
+        for name[i] in ["全部","代理","Clash 直连","未经过 Clash","待确认"]: Rectangle {
+            width:caption.preferred-width + (i==0 ? 17px : 31px);
+            border-radius:7px;
+            background:root.selected==i ? Theme.selected : hover.has-hover ? Theme.hover : transparent;
+            border-width:focus.has-focus ? 1px : 0px; border-color:Theme.accent;
+            HorizontalLayout {
+                alignment:center;spacing:5px;
+                if i>0: Dot {tone:Theme.tint(i);}
+                caption := T {text:name;font-size:min(Theme.secondary,15px);
+                    font-weight:root.selected==i ? 650 : 450;color:root.selected==i ? Theme.accent : Theme.gray;}
+            }
+            accessible-role:radio-button;accessible-label:name;accessible-checked:root.selected==i;
+            accessible-action-default=>{root.choose(i);}
+            focus := FocusScope {key-pressed(e)=>{
+                if e.text==" " || e.text==Key.Return {root.choose(i);return accept;}
+                return reject;
+            }}
+            hover := TouchArea {mouse-cursor:pointer;clicked=>{root.choose(i);}}
+        }
+    }
 }
 export component Heading inherits HorizontalLayout {
     in property <string> label;
@@ -282,15 +376,15 @@ export component Plot inherits Rectangle {
     in property <[string]> x-labels;
     in property <[string]> hints;
     in property <bool> detail;
-    min-height:90px;
-    property <length> pad:Theme.compact*5.8 + 8px;
+    min-height:76px;
+    property <length> pad:root.width<410px ? 65px : Theme.compact*5.8 + 8px;
     for label[i] in root.y-labels: Muted {
         x:0px; width:root.pad - 8px; height:18px;
         y:i*(root.height - 40px)/max(1,root.y-labels.length - 1) + 1px;
-        text:label;font-size:Theme.compact; horizontal-alignment:right;
+        text:label;font-size:root.width<410px ? 11px : Theme.compact; horizontal-alignment:right;
     }
     chart := Rectangle {
-        x:root.pad; y:10px; width:parent.width - self.x - 36px; height:parent.height - 40px;
+        x:root.pad; y:10px; width:parent.width - self.x - (root.width<410px ? 5px : 36px); height:parent.height - 40px;
         init => {
             PlotBounds.inner-width = self.width;
             PlotBounds.inner-height = self.height;
@@ -298,17 +392,17 @@ export component Plot inherits Rectangle {
         changed width => {PlotBounds.inner-width = self.width;}
         changed height => {PlotBounds.inner-height = self.height;}
         if root.detail: Rectangle {
-            for mark[j] in 25 : Rectangle {x:parent.width*j/24;width:1px;background:#ebf1f8;}
+            for mark[j] in 25 : Rectangle {x:parent.width*j/24;width:1px;background:Theme.line;}
         }
         for l[i] in root.y-labels: Rectangle {
             y:i*parent.height/max(1,root.y-labels.length - 1);
-            height:1px;background:#d9e5f3;
+            height:1px;background:Theme.line;
         }
         Image { source:root.plot; width:100%;height:100%; image-fit:fill; }
         for v[i] in root.x-labels : Muted {
             width:74px; height:22px; y:parent.height + 5px; horizontal-alignment:center;
-            x: parent.width * i / max(1,root.x-labels.length - 1) - 37px;
-            text:v; font-size:Theme.compact;
+            x: (parent.width - (root.width<410px ? 74px : 0px)) * i / max(1,root.x-labels.length - 1) - (root.width<410px ? 0px : 37px);
+            text:v; font-size:root.width<410px ? 11px : Theme.compact;
         }
         hover := TouchArea {mouse-cursor:crosshair;}
         if hover.has-hover && root.hints.length > 0 : Rectangle {
@@ -316,8 +410,8 @@ export component Plot inherits Rectangle {
         }
         if hover.has-hover && root.hints.length > 0 : Rectangle {
             x:min(max(0px,hover.mouse-x + (hover.mouse-x > parent.width - self.width - 10px ? -self.width - 9px : 9px)),parent.width - self.width);
-            y:0px; width:178px;height:info.preferred-height + 16px;
-            background:#fffffffa;border-radius:6px;border-color:Theme.border;border-width:1px;
+            y:0px; width:min(parent.width,178px);height:info.preferred-height + 16px;
+            background:Theme.paper;border-radius:6px;border-color:Theme.border;border-width:1px;
             info := T {height:self.preferred-height; x:11px; width:parent.width - 20px;
                 text:root.hints[max(0,min(root.hints.length - 1,round((root.hints.length - 1)*hover.mouse-x / hover.width)))];
                 font-size:Theme.compact;
@@ -325,7 +419,24 @@ export component Plot inherits Rectangle {
         }
     }
 }
+// 系统没有返回图标时，保留可区分的应用首字，不猜测进程身份。
+export component AppIcon inherits Rectangle {
+    in property <image> icon;
+    in property <bool> has-icon;
+    in property <Badge> badge;
+    in property <string> fallback:"\u{e7f4}";
+    in property <length> size:22px;
+    width:root.size;
+    if root.has-icon: Image {source:root.icon;width:root.size;height:root.size;image-fit:contain;}
+    if !root.has-icon && root.badge.letter!="": Rectangle {
+        width:root.size;height:root.size;background:root.badge.tint;border-radius:root.size*0.31;
+        T {text:root.badge.letter;color:white;font-weight:650;
+            font-size:root.size*0.58;horizontal-alignment:center;}
+    }
+    if !root.has-icon && root.badge.letter=="": Glyph {text:root.fallback;color:Theme.muted;width:root.size;font-size:root.size - 2px;}
+}
 export component NameCell inherits Rectangle {
+    in property <Badge> badge;
     in property <string> label;
     in property <image> icon;
     in property <bool> has-icon;
@@ -335,39 +446,36 @@ export component NameCell inherits Rectangle {
     in property <string> fallback:"\u{e71d}";
     HorizontalLayout {
         spacing:8px;
-        if root.has-icon: Rectangle {width:root.size; Image {source:root.icon;width:root.size;height:root.size;image-fit:contain;} }
-        if !root.has-icon: Glyph {text:root.fallback;color:Theme.muted;width:root.size;font-size:root.size - 2px;}
+        AppIcon {size:root.size;icon:root.icon;has-icon:root.has-icon;badge:root.badge;fallback:root.fallback;}
         T {text:root.label;font-size:root.text-size;font-weight:root.weight; horizontal-stretch:1; min-width:0px;}
     }
 }
 export component Way inherits Rectangle {
     in property <int> code;
-    in property <bool> live;
     in property <length> size:Theme.secondary;
     HorizontalLayout {spacing:4px;
         Glyph {text:root.code==1 ? "\u{e968}" : root.code==2 ? "\u{e72a}" : root.code==3 ? "\u{e774}" : "\u{e712}";color:Theme.label-color(root.code);font-size:16px;}
-        T {text:Theme.caption(root.code);font-size:root.size;color:root.live ? Theme.ink : Theme.label-color(root.code);font-weight:root.live ? 450 : 600;}
+        T {text:Theme.caption(root.code);font-size:root.size;color:Theme.label-color(root.code);font-weight:600;}
     }
 }
 export component FlowTable inherits Rectangle {
     in property <[Entry]> entries;
     in property <string> selected;
     in property <string> empty:"这段时间还没有记录";
-    in property <bool> live:false;
+    in-out property <length> scroll-y;
     in property <SortKey> sort-key;
     callback sorted(SortKey);
     callback choose(Entry, int);
-    callback open(string);
     in property <bool> compact;
     private property <length> w: self.width - 14px;
     private property <length> size:root.width<940px ? Theme.secondary : Theme.body;
     private property <length> time-col:root.width<940px ? 82px : 100px;
     private property <length> header-size:root.width<940px ? Theme.compact : Theme.secondary;
     // 表头、数据行共享列宽；明细给最后活动保留独立空间。
-    private property <length> app-col:root.w*(root.live ? 0.19 : 0.175);
-    private property <length> way-col:max(Theme.compact*7.2 + 24px,root.w*(root.live ? 0.145 : 0.139));
-    private property <length> node-col:root.w*(root.live ? 0.18 : 0.14);
-    private property <length> rate-col:max(root.size*(root.live ? 6.2 : 4.85),root.w*(root.live ? 0.11 : 0.085));
+    private property <length> app-col:root.w*0.175;
+    private property <length> way-col:max(Theme.compact*7.2 + 24px,root.w*0.139);
+    private property <length> node-col:root.w*0.14;
+    private property <length> rate-col:max(root.size*4.85,root.w*0.085);
     VerticalLayout {
         Rectangle {
             height:root.compact ? 31px : 35px; background:Theme.header; border-radius:5px;
@@ -377,33 +485,33 @@ export component FlowTable inherits Rectangle {
                 SortHeader {size:root.header-size;label:"目标地址";horizontal-stretch:1;column:address;sort-key:root.sort-key;sorted(s)=>{root.sorted(s);}}
                 SortHeader {size:root.header-size;label:"走向";width:root.way-col;column:route;sort-key:root.sort-key;sorted(s)=>{root.sorted(s);}}
                 SortHeader {size:root.header-size;label:"实际出口";width:root.node-col;column:node;sort-key:root.sort-key;sorted(s)=>{root.sorted(s);}}
-                SortHeader {size:root.header-size;label:root.live ? "下载速度" : "下载";width:root.rate-col;align-end:true;column:download;sort-key:root.sort-key;sorted(s)=>{root.sorted(s);}}
-                SortHeader {size:root.header-size;label:root.live ? "上传速度" : "上传";width:root.rate-col;align-end:true;column:upload;sort-key:root.sort-key;sorted(s)=>{root.sorted(s);}}
-                if !root.live: SortHeader {size:root.header-size;label:"最后活动";width:root.time-col;align-end:true;column:last;sort-key:root.sort-key;sorted(s)=>{root.sorted(s);}}
+                SortHeader {size:root.header-size;label:"下载";width:root.rate-col;align-end:true;column:download;sort-key:root.sort-key;sorted(s)=>{root.sorted(s);}}
+                SortHeader {size:root.header-size;label:"上传";width:root.rate-col;align-end:true;column:upload;sort-key:root.sort-key;sorted(s)=>{root.sorted(s);}}
+                SortHeader {size:root.header-size;label:"最后活动";width:root.time-col;align-end:true;column:last;sort-key:root.sort-key;sorted(s)=>{root.sorted(s);}}
             }
         }
         body := Rectangle {
             vertical-stretch:1;
             if root.entries.length==0 : Muted {text:root.empty; horizontal-alignment:center;}
             ListView {
+                content-y<=>root.scroll-y;
                 for row[i] in root.entries: Rectangle {
                     width:body.width - 15px;
-                    height:root.compact ? max(29px,root.size + 14px) : root.live ? 37px : 33px;
-                    background:root.selected==row.key ? Theme.tint(row.code).with-alpha(0.13) : tap.has-hover ? Theme.hover : transparent;
+                    height:root.compact ? max(29px,root.size + 14px) : 36px;
+                    background:root.selected==row.key ? Theme.selected : tap.has-hover ? Theme.hover : transparent;
                     tap := TouchArea {
                         mouse-cursor:pointer;
                         clicked=>{root.choose(row,i);}
-                        double-clicked=>{if root.live {root.open(row.key);}}
                     }
                     HorizontalLayout {
                         x:0px;width:root.w;padding-left:8px;padding-right:4px;spacing:6px;
-                        NameCell {label:row.name;text-size:root.size;size:root.width<940px ? 17px : 20px;has-icon:row.has-icon;icon:row.icon;width:root.app-col;}
+                        NameCell {label:row.name;text-size:root.size;size:root.width<940px ? 17px : 20px;has-icon:row.has-icon;icon:row.icon;badge:row.badge;width:root.app-col;}
                         T {font-size:root.size;text:row.address;horizontal-stretch:1;min-width:0px;}
-                        Way {code:row.code;live:root.live;size:root.width<940px ? Theme.compact : Theme.secondary;width:root.way-col;}
+                        Way {code:row.code;size:root.width<940px ? Theme.compact : Theme.secondary;width:root.way-col;}
                         T {font-size:root.size;text:row.via;width:root.node-col;}
                         T {font-size:root.size;text:row.down;width:root.rate-col;horizontal-alignment:right;}
                         T {font-size:root.size;text:row.up;width:root.rate-col;horizontal-alignment:right;}
-                        if !root.live: T {font-size:root.width<940px ? Theme.compact : root.size;text:row.stamp;width:root.time-col;horizontal-alignment:right;}
+                        T {font-size:root.width<940px ? Theme.compact : root.size;text:row.stamp;width:root.time-col;horizontal-alignment:right;}
                     }
                     Rule {y:parent.height - 1px;background:Theme.line;}
                     if row.key==root.selected: Rectangle {x:0px;width:3px;background:Theme.tint(row.code);}

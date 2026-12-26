@@ -1,125 +1,90 @@
 import { ListView } from "std-widgets.slint";
-import { Act, Column, Choice, DataBar, Entry, Glyph, Head, Heading, Landscape, Muted, NameCell, Panel, Period, Plot,
-    Rank, Rule, Search, SortHeader, SortKey, SplitMeter, Stat, Summary, T, Theme, VRule, Way, Dot } from "widgets.slint";
-
-export component LiveSummary inherits Rectangle {
-    in property <[Stat]> amounts;
-    in-out property <int> span;
-    callback changed();
-
-    // 只按可用宽度划分四列，速率变化、单位切换和连接数增加都不能推动相邻列。
-    private property <bool> narrow:root.width<700px;
-    private property <length> selector:root.narrow ? (Theme.font-px>=16 ? 140px : 121px) : 144px;
-    private property <length> available:root.width - root.selector - (root.narrow ? 6px : 14px);
-    private property <length> speed-width:root.available*0.274;
-    private property <length> volume-width:root.available*0.244;
-    private property <length> count-width:root.available - 2*root.speed-width - root.volume-width;
-    private property <length> inset:root.narrow ? 8px : 15px;
-    private property <length> unit-size:root.narrow ? Theme.compact : Theme.body + 1px;
-    height:root.narrow ? 56px : 68px;
-    for s[i] in root.amounts: Rectangle {
-        x:i<3 ? i*root.speed-width : root.available - root.count-width;
-        width:i<2 ? root.speed-width : i==2 ? root.volume-width : root.count-width;
-        if i>0: VRule {x:0px;height:parent.height*0.82;}
-        metric := Rectangle {
-            x:i==0 ? 2px : root.inset; width:parent.width - self.x - 4px;
-            // 最大常用值按 1023、99.9、9.99，速率单位按 MB/s 预留。超长值仅收小本格数字。
-            property <length> digits:i==3 ? self.width : min(self.width - root.unit-size*(i==2 ? 1.8 : 2.85) - 3px,
-                root.narrow ? 64px : 91px);
-            property <length> number-size: min(Theme.body + (root.narrow ? 10px : i<2 ? 20px : 16px),
-                self.digits / max(2.62,0.64*s.amount.character-count));
-            HorizontalLayout {
-                x:0px;width:parent.width;y:0px;alignment:start;height:22px;spacing:3px;
-                if i<2: Glyph {text:i==0 ? "\u{e74b}" : "\u{e74a}";font-size:Theme.body;
-                    color:i==0 ? Theme.accent : Theme.success;width:Theme.body;}
-                T {text:s.title;font-size:root.narrow ? min(Theme.body,15px) : Theme.heading;font-weight:500;}
-            }
-            T {x:0px;y:22px;width:metric.digits;height:parent.height - 22px;
-                text:s.amount;font-size:metric.number-size;font-weight:700;}
-            if i!=3: T {x:metric.digits + 3px;y:24px;width:parent.width - self.x;height:parent.height - 24px;
-                text:s.unit;font-size:root.unit-size;color:Theme.gray;}
-        }
-    }
-    Choice {x:parent.width - self.width;width:root.selector;model:["最近 1 分钟","最近 5 分钟"];
-        current-index<=>root.span;selected(v)=>{root.changed();}}
-}
+import { Act, Choice, Column, DataBar, Entry, Head, Heading, Muted, NameCell, Panel, Period, Plot,
+    Rank, Rule, Search, SortHeader, SortKey, SplitMeter, Stat, T, Theme, VRule, Way, Dot } from "widgets.slint";
 
 export component Usage inherits Rectangle {
     in property <[Stat]> amounts;
     in property <[Rank]> ranks;
+    in property <[Stat]> focused;
+    in property <string> total;
     in property <[Entry]> breakdown;
     in property <string> selected;
     in property <int> group;
     in-out property <string> term;
     in property <SortKey> rank-sort;
     in property <SortKey> breakdown-sort;
-    in property <image> river;
+    in-out property <length> scroll-y;
+    in-out property <length> side-y;
     in property <image> icon;
     in property <bool> has-icon;
-    callback group-changed(int);
+    callback all();
     callback searched();
     callback choose(string);
     callback sort-rank(SortKey);
     callback sort-breakdown(SortKey);
-    callback drill(string,int);
+    callback drill(Entry);
     private property <bool> compact:root.height<594px;
     private property <bool> narrow:root.width<1060px;
-    private property <length> title-height:root.compact ? 52px : 70px;
+    private property <length> title-height:root.compact ? 45px : 63px;
     private property <bool> small:root.width<930px;
-    private property <length> data-size:root.small ? Theme.compact : root.narrow ? Theme.secondary : Theme.body;
-    pure function num-col(index:int)->length {
-        return root.small ? (index==0 ? 63px : index==1 ? 80px : 94px) : left.width*0.17;
-    }
+    private property <length> data-size:root.small ? min(15px,Theme.secondary) : Theme.body;
+    private property <[Column]> columns:[Column.total,Column.proxy,Column.direct,Column.outside,Column.unknown];
+    private property <int> rank-choice:root.rank-sort.column==Column.proxy ? 1 : root.rank-sort.column==Column.direct ? 2 :
+        root.rank-sort.column==Column.outside ? 3 : root.rank-sort.column==Column.unknown ? 4 : 0;
     private property <length> amount-col:root.small ? 68px : root.narrow ? 75px : 85px;
-    private property <length> exit-col:root.small ? 57px : (root.width*0.47 - 10px)*0.201;
+    private property <length> exit-col:root.small ? 89px : root.width*0.127;
     private property <length> way-col:root.small ? (Theme.font-px>=16 ? 111px : 98px) : root.narrow ? 107px : 129px;
-    private property <length> row-height:root.compact ? 39px : 55px;
-    private property <length> detail-height:root.compact ? 31px : 40px;
+    private property <length> row-height:root.compact ? 42px : 55px;
+    private property <length> detail-height:root.compact ? 33px : 42px;
     VerticalLayout {
         x:0px;y:0px;width:100%;height:100%;
         spacing:root.compact ? 10px : 16px;
         Panel {
-            height:root.compact ? 84px : 114px;
-            VerticalLayout {
-                padding-left:19px;padding-right:19px;spacing:root.compact ? 5px : 12px;alignment:center;
-                Summary {amounts:root.amounts;stacked:true;compact:root.compact;height:root.compact ? 60px : 68px;}
-                SplitMeter {amounts:root.amounts;}
+            height:root.compact ? 63px : 79px;
+            HorizontalLayout {
+                padding-left:17px;padding-right:12px;spacing:10px;
+                VerticalLayout {alignment:center;
+                    Muted {text:"时段合计";height:22px;}
+                    T {text:root.total;font-weight:700;color:Theme.accent;font-size:Theme.heading + 1px;height:28px;}
+                }
+                for item in root.amounts: VerticalLayout {
+                    alignment:center;
+                    HorizontalLayout {height:22px;spacing:6px;alignment:start;
+                        Dot {tone:Theme.tint(item.code);}
+                        Muted {text:item.title;}
+                    }
+                    T {text:item.amount+" "+item.unit;font-weight:650;font-size:Theme.heading;height:28px;}
+                }
             }
         }
         HorizontalLayout {
             spacing:10px;
             left := Panel {
-                width:parent.width*0.53;
+                width:parent.width*0.40;
                 VerticalLayout {
                     padding-left:root.small ? 7px : 13px;padding-right:root.small ? 6px : 12px;padding-bottom:6px;
                     HorizontalLayout {
                         height:root.title-height;spacing:5px;
-                        Glyph {text:"\u{e81e}";font-size:19px;}
-                        for l[i] in ["应用","域名","节点"]: Act {
-                            label:l;chosen:root.group==i;subtle:true;size:Theme.body;
-                            clicked=>{root.group-changed(i);}
-                        }
+                        Head {text:["应用排行","域名排行","节点排行"][root.group];font-size:Theme.heading;}
                         Rectangle {horizontal-stretch:1;}
                         Search {width:root.small ? 136px : root.narrow ? 153px : 216px; text<=>root.term;
                             placeholder-text:"搜索"+["应用","域名","节点"][root.group];edited(v)=>{root.searched();}}
                     }
-                    Rectangle {
-                        height:34px;background:Theme.header;border-radius:6px;
-                        HorizontalLayout {
-                            padding-left:10px;padding-right:16px;spacing:5px;
-                            SortHeader {label:["应用","域名","节点"][root.group];horizontal-stretch:1;
-                                column:name;sort-key:root.rank-sort;sorted(s)=>{root.sort-rank(s);}}
-                            for label[i] in ["代理","Clash 直连","未经过 Clash"]: SortHeader {
-                                width:root.num-col(i);label:label;align-end:true;size:root.narrow ? min(12px,Theme.compact) : Theme.secondary;
-                                column:[Column.proxy,Column.direct,Column.outside][i];sort-key:root.rank-sort;
-                                sorted(s)=>{root.sort-rank(s);}
-                            }
-                        }
+                    HorizontalLayout {
+                        height:35px;spacing:7px;padding-left:8px;padding-right:7px;
+                        SortHeader {label:["应用","域名","节点"][root.group];horizontal-stretch:1;
+                            column:name;sort-key:root.rank-sort;sorted(s)=>{root.sort-rank(s);}}
+                        Choice {width:root.small ? 132px : 152px;
+                            model:["合计","代理","Clash 直连","未经过 Clash","待确认"];current-index:root.rank-choice;
+                            selected(v)=>{root.sort-rank({column:root.columns[self.current-index],ascending:false});}}
+                        SortHeader {label:"用量";column:root.columns[root.rank-choice];width:60px;align-end:true;
+                            sort-key:root.rank-sort;sorted(s)=>{root.sort-rank(s);}}
                     }
                     rank-body := Rectangle {
                         vertical-stretch:1;
                         if root.ranks.length==0: Muted {text:"暂无匹配用量";horizontal-alignment:center;}
                         ListView {
+                            content-y<=>root.scroll-y;
                             for r in root.ranks: Rectangle {
                                 height:root.row-height; width:rank-body.width - 14px;border-radius:5px;
                                 background:r.name==root.selected ? Theme.selected : item-area.has-hover ? Theme.hover : transparent;
@@ -128,18 +93,18 @@ export component Usage inherits Rectangle {
                                 HorizontalLayout {padding-left:10px;padding-right:2px;spacing:5px;
                                     Rectangle {
                                         horizontal-stretch:1;
-                                        NameCell {height:root.compact ? 23px : 29px;y:root.compact ? 2px : 6px;label:r.name;icon:r.icon;has-icon:r.has-icon;
+                                        NameCell {height:root.compact ? 23px : 29px;y:root.compact ? 2px : 6px;label:r.name;icon:r.icon;has-icon:r.has-icon;badge:r.badge;
                                             size:root.compact ? 18px : 24px;text-size:root.data-size;fallback:root.group==0 ? "\u{e71d}" : "\u{e774}";}
                                         strip := Rectangle {
                                             height:root.compact ? 4px : 6px;y:parent.height - (root.compact ? 11px : 14px);x:root.compact ? 26px : 32px;width:min(175px,parent.width - self.x - 6px);
                                             background:Theme.track;border-radius:3px;clip:true;
-                                            Rectangle {x:0px;width:r.x*parent.width;background:Theme.accent;}
+                                            Rectangle {x:0px;width:r.x*parent.width;background:Theme.tint(1);}
                                             Rectangle {x:r.x*parent.width;width:r.y*parent.width;background:Theme.tint(2);}
                                             Rectangle {x:(r.x + r.y)*parent.width;width:r.z*parent.width;background:Theme.tint(3);}
                                             Rectangle {x:(r.x + r.y + r.z)*parent.width;width:r.other*parent.width;background:Theme.tint(4);}
                                         }
                                     }
-                                    for n[i] in [r.a,r.b,r.c]: T {width:root.num-col(i);text:n;horizontal-alignment:right;font-size:root.data-size;}
+                                    T {text:r.total;width:root.small ? 85px : 116px;horizontal-alignment:right;font-weight:650;font-size:root.data-size;}
                                 }
                                 Rule {y:parent.height - 1px;}
                             }
@@ -156,31 +121,38 @@ export component Usage inherits Rectangle {
                         NameCell {label:root.selected==""?"访问明细":root.selected;has-icon:root.has-icon;icon:root.icon;
                             fallback:root.group==0 ? "\u{e71d}" : "\u{e774}";size:root.small ? 21px : 28px;text-size:Theme.heading + 1px;weight:700;
                             horizontal-stretch:1;min-width:0px;}
-                        Act {label:"查看连接  ›";plain:true;enabled:root.selected!="";clicked=>{root.drill(root.selected,0);}}
+                        Act {label:"查看记录  ›";plain:true;enabled:root.selected!="";clicked=>{root.all();}}
+                    }
+                    if root.focused.length==4: Rectangle {
+                        height:root.compact ? 57px : 75px;
+                        for s[i] in root.focused: Rectangle {
+                            x:mod(i,2)*parent.width*0.5;y:floor(i/2)*parent.height*0.5;
+                            width:parent.width/2;height:parent.height/2;
+                            HorizontalLayout {padding-left:6px;padding-right:13px;spacing:6px;
+                                Dot {tone:Theme.tint(s.code);}
+                                Muted {text:s.title;font-size:root.small ? Theme.compact : Theme.secondary;horizontal-stretch:1;}
+                                T {text:s.amount+" "+s.unit;font-size:root.data-size;font-weight:650;}
+                            }
+                        }
                     }
                     Rectangle {
-                        height:34px;background:Theme.header;border-radius:6px;
+                        height:31px;background:Theme.header;border-radius:6px;
                         HorizontalLayout {padding-left:6px;padding-right:16px;spacing:4px;
                             SortHeader {label:root.group==1 ? "应用" : "域名 / IP";horizontal-stretch:1;
                                 column:address;sort-key:root.breakdown-sort;sorted(s)=>{root.sort-breakdown(s);}}
                             SortHeader {label:"走向";width:root.way-col;column:Column.route;sort-key:root.breakdown-sort;sorted(s)=>{root.sort-breakdown(s);}}
                             SortHeader {label:"出口";width:root.exit-col;column:node;sort-key:root.breakdown-sort;sorted(s)=>{root.sort-breakdown(s);}}
-                            SortHeader {label:"用量";align-end:true;width:root.amount-col;column:total;sort-key:root.breakdown-sort;sorted(s)=>{root.sort-breakdown(s);}}
+                            SortHeader {label:"用量";align-end:true;width:root.amount-col;column:Column.total;sort-key:root.breakdown-sort;sorted(s)=>{root.sort-breakdown(s);}}
                         }
                     }
                     detail-body := Rectangle {
                         vertical-stretch:1;
-                        // 只利用末行以下的空白，记录增多时整块空间交还给滚动列表。
-                        property <length> spare:self.height - root.detail-height*root.breakdown.length;
-                        if detail-body.spare>65px && root.breakdown.length>0: Landscape {
-                            art:root.river;height:min(detail-body.spare - 7px,215px);width:parent.width;
-                            y:parent.height - self.height - 4px;opacity:0.83;
-                        }
                         ListView {
+                            content-y<=>root.side-y;
                             for f in root.breakdown: Rectangle {
                                 height:root.detail-height;width:detail-body.width - 14px;
                                 background:sub-tap.has-hover ? Theme.hover : transparent;
-                                sub-tap := TouchArea {mouse-cursor:pointer;clicked=>{root.drill(f.address,f.code);}}
+                                sub-tap := TouchArea {mouse-cursor:pointer;clicked=>{root.drill(f);}}
                                 HorizontalLayout {padding-left:6px;padding-right:2px;spacing:4px;
                                     T {text:f.address;min-width:0px;horizontal-stretch:1;font-size:root.data-size;}
                                     Way {code:f.code;width:root.way-col;size:root.data-size;}
@@ -208,6 +180,8 @@ export component History inherits Rectangle {
     in property <[string]> x-labels;
     in property <[string]> hints;
     in property <bool> hourly;
+    in-out property <length> scroll-y;
+    callback day(string);
     callback sorted(SortKey);
     private property <bool> compact:root.height<585px;
     private property <length> spacing:root.width<935px ? 12px : root.width<1040px ? 17px : 27px;
@@ -217,13 +191,13 @@ export component History inherits Rectangle {
         x:0px;y:0px;width:100%;height:100%;
         spacing:root.compact ? 10px : 16px;
         Panel {
-            height:min(325px,max(158px,root.height*0.38));
+            height:min(325px,max(140px,root.height*0.355));
             HorizontalLayout {
                 padding:root.compact ? 9px : 20px;spacing:root.compact ? 12px : 22px;
                 VerticalLayout {
                     width:max(Theme.secondary*7.4 + 114px,parent.width*0.215);alignment:center;spacing:root.compact ? 4px : 12px;
                     for item in root.amounts: HorizontalLayout {
-                        spacing:6px;height:root.compact ? 27px : 36px;
+                        spacing:6px;height:root.compact ? 24px : 36px;
                         Dot {tone:Theme.tint(item.code);}
                         T {text:item.title;font-size:root.width<1050px ? Theme.secondary : Theme.body + 1px;min-width:0px;horizontal-stretch:1;}
                         T {text:item.amount;font-size:root.width<1050px ? Theme.body + 4px : Theme.body + 10px;font-weight:700;}
@@ -243,9 +217,9 @@ export component History inherits Rectangle {
             VerticalLayout {
                 padding-left:14px;padding-right:14px;padding-bottom:7px;
                 HorizontalLayout {
-                    height:root.compact ? 39px : 48px;spacing:13px;alignment:start;
+                    height:root.compact ? 34px : 48px;spacing:13px;alignment:start;
                     Heading {label:"用量明细";symbol:"\u{e81e}";size:Theme.heading;}
-                    Muted {text:"条长按各列峰值对比";font-size:Theme.secondary;}
+                    Muted {text:root.hourly ? "条长按各列峰值对比" : "单击日期查看当天排行，条长按各列峰值对比";font-size:Theme.secondary;}
                 }
                 Rectangle {
                     height:root.compact ? 31px : 35px;background:Theme.header;border-radius:5px;
@@ -258,10 +232,13 @@ export component History inherits Rectangle {
                     }
                 }
                 ListView {
+                    content-y<=>root.scroll-y;
                     for p in root.periods: Rectangle {
-                        height:root.compact ? 28px : 43px;width:root.table-width - 14px;
+                        height:root.compact ? max(25px,Theme.body + 9px) : 43px;width:root.table-width - 14px;
+                        background:jump.has-hover && p.date!="" ? Theme.hover : transparent;
+                        jump := TouchArea {enabled:p.date!="";mouse-cursor:pointer;clicked=>{root.day(p.date);}}
                         HorizontalLayout {padding-left:17px;padding-right:13px;spacing:root.spacing;
-                            T {width:123px;text:p.label;}
+                            T {width:123px;text:p.label+(p.date!="" ? "   ›" : "");color:p.date!="" ? Theme.accent : Theme.ink;}
                             for item in p.values : DataBar {width:root.col-width;value:item;compact:root.compact;}
                         }
                         Rule {y:parent.height - 1px;}
