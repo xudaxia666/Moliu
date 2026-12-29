@@ -12,11 +12,22 @@
 4. 在「用量分析」按应用、域名、节点或历史趋势复盘用量。选中排行后，点击右侧某个目标可以带着当前条件查看连接记录。
 5. 在「订阅用量」查看当前及其他远程订阅。可以手动校准，或在「设置 → 订阅校准」开启每 15 分钟仅对当前订阅校准一次。
 
-关闭窗口默认保留托盘监控。左键单击托盘图标恢复窗口，右键菜单可以打开订阅用量或彻底退出。设置支持开机启动、保留天数、每月代理用量预算、代理速度提醒和单个域名走向变化提醒。
+关闭窗口默认保留托盘监控。左键单击托盘图标恢复窗口，右键菜单可以打开订阅用量、检查更新或彻底退出。设置支持开机启动、保留天数、每月代理用量预算、代理速度提醒和单个域名走向变化提醒。
 
 默认窗口为 854 × 560 逻辑像素，随 Windows 显示缩放。**晴川**为默认亮色主题，[夜航](docs/night.png)为暗色主题，两套主题共用相同的分栏布局。点击右上角的月亮或太阳可直接切换并记住主题，保留当前筛选和选择。
 
 在「设置 → 常规」内切换主题或字号仅预览，点击「保存设置」后应用到全部页面。字号可选小号（13 px）、标准（14 px）、大号（16 px）和特大（18 px）。有未保存的修改时，离开设置可选择继续编辑或放弃修改。
+
+### 版本更新
+
+**v0.4.0 及更早版本需要先手动升级一次。** 退出旧版后，在原目录用[正式版](https://github.com/xudaxia666/Moliu/releases/latest)的 `Moliu.exe` 替换原程序。从 v0.5.0 起，墨流正式版默认在启动约 15 秒后、常驻期间每 24 小时检查一次 GitHub Releases。可在「设置 → 版本更新」关闭自动检查并保存，不影响订阅校准。
+
+1. 在[设置 → 版本更新](docs/updates.png)或托盘菜单手动检查。发现新版时，点击托盘通知可查看版本、下载大小、更新摘要和 GitHub 发行说明。
+2. 「稍后提醒」暂停当前版本的自动提醒约 24 小时。「跳过此版本」只跳过该版本的自动提醒，仍可手动检查。选择按程序路径保存在当前用户的 `%LOCALAPPDATA%\Moliu\Updates` 目录。
+3. 点击「更新并重启」后才下载，中途可以取消。请先保存或放弃设置草稿，等待采集授权和订阅校准完成。下载时离开更新页或隐藏窗口，下载完成后可返回该页点击「安装并重启」。
+4. 请使用普通用户权限，把程序放在可写目录。墨流验证发布密钥、程序签名、版本和平台后，在原目录替换主程序并重启，保留设置、历史和启动路径。启动新版进程失败时会尝试还原。若启动后使用异常，可退出墨流，将同目录的 `Moliu-v旧版本号-随机编号.bak` 恢复为原程序文件名。
+
+检查只读取墨流的公开发行信息，下载仅访问 GitHub 和其发行文件分发域名，不发送流量记录、订阅地址或 Clash 凭证。未签名或自行签名的构建仅可手动检查，不支持程序内安装。`--demo` 和 `--screenshots` 使用内存中的更新样例，不下载或替换程序。
 
 ### 自动采集
 
@@ -83,11 +94,18 @@ cargo build --release --locked
 ```powershell
 .\scripts\build-release.ps1
 .\target\dist\Moliu.exe --collector-info | Out-String
+.\target\dist\Moliu.exe --update-info | Out-String
 ```
 
 脚本通过 Windows CNG 使用当前用户的墨流专用非导出密钥。签名用于采集端验证主程序及配套采集映像，不安装系统证书，不更改 Windows 的 UAC 设置。发布独立 EXE 和制作 ZIP 时都取 `target\dist\Moliu.exe`，不要再修改签名后的程序。此脚本不创建 Git 标签、不上传文件。
 
 持续发布时使用相同 Windows 用户及密钥。密钥丢失或更换构建机后重新生成密钥，用户需要重新确认一次。对比前后两次输出中的 `installed`，值相同且 `signed=true` 表示同一授权副本可复用。`--collector-info` 仅读取程序自身，不读取系统流量或更改授权。
+
+### 制作可在线更新的正式版
+
+使用三段正式版本号。构建脚本在原采集签名字段前加入版本和 Windows x64 标记，两者与 EXE 一起签名，无需另发签名文件。用 `--update-info` 核对版本、架构及 `official=true`。自行生成的密钥不能替代墨流更新公钥。
+
+发布时先上传签名后的 `target\dist\Moliu.exe`，保留资产名 `Moliu.exe`。ZIP 和 SHA256SUMS.txt 也应基于同一文件生成。核对附件后再将同版本的 `v主版本.次版本.修订号` 标签设为 GitHub 最新正式版。已发布的版本请勿原地换包，版本相同不会触发升级。
 
 ### 本地检查
 
@@ -98,6 +116,13 @@ cargo test --release --locked
 cargo fmt --manifest-path collector/Cargo.toml --all -- --check
 cargo clippy --manifest-path collector/Cargo.toml --release --locked --all-targets -- -D warnings
 cargo test --manifest-path collector/Cargo.toml --release --locked
+```
+
+正式包构建后可额外运行以下检查。第一条只对本地签名包的临时副本进行替换和只读启动，第二条联网读取公开版本和校验文件。
+
+```powershell
+cargo test --release --locked update::package::tests::signed_package -- --ignored
+cargo test --release --locked update::github::tests::live_github -- --ignored
 ```
 
 `Moliu.exe --demo` 使用独立的内存样本，不接入实际 Clash 或系统流量。`--screenshots` 使用相同样本运行界面检查并将截图写入工作目录下的 `.qa`。`--tray` 仅在托盘启动。

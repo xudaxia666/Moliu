@@ -5,6 +5,7 @@ use crate::{
     engine::{Command, State, Worker},
     model::*,
     platform,
+    update::Updater,
 };
 use anyhow::{Result, anyhow, ensure};
 use slint::{
@@ -345,6 +346,7 @@ fn sync_form(ui: &Desktop, settings: &Settings, startup: bool) {
     ui.set_night(settings.appearance == Appearance::Night);
     ui.set_keep_tray(settings.tray);
     ui.set_auto_check(settings.auto);
+    ui.set_check_updates(settings.check_updates);
     ui.set_budget(settings.budget.to_string().into());
     ui.set_spike(settings.spike.to_string().into());
     ui.set_watch(settings.watch.clone().into());
@@ -814,6 +816,7 @@ fn save(ui: &Desktop, tx: &mpsc::Sender<Command>) -> Result<()> {
         spike: num(ui.get_spike())?,
         watch,
         auto: ui.get_auto_check(),
+        check_updates: ui.get_check_updates(),
         tray: ui.get_keep_tray(),
     };
     if !ui.get_preview() {
@@ -848,6 +851,18 @@ pub fn run(preview: bool, hidden: bool, screens: bool) -> Result<()> {
     let tray = Rc::new((!preview).then(platform::Tray::new));
     let visible = Rc::new(ViewVisible::default());
     let view = Rc::new(RefCell::new(View::default()));
+    let updater = Rc::new(RefCell::new(Updater::default()));
+    ui.set_version(env!("CARGO_PKG_VERSION").into());
+    let weak = ui.as_weak();
+    let controller = updater.clone();
+    let v = view.clone();
+    ui.on_update_action(move |action| {
+        if let Some(ui) = weak.upgrade() {
+            controller
+                .borrow_mut()
+                .action(&ui, action, v.borrow().current.as_deref());
+        }
+    });
     let weak = ui.as_weak();
     let v = view.clone();
     let c = tx.clone();
@@ -895,6 +910,7 @@ pub fn run(preview: bool, hidden: bool, screens: bool) -> Result<()> {
             || ui.get_night() != (cfg.appearance == Appearance::Night)
             || ui.get_keep_tray() != cfg.tray
             || ui.get_auto_check() != cfg.auto
+            || ui.get_check_updates() != cfg.check_updates
             || ui.get_budget().as_str() != cfg.budget.to_string()
             || ui.get_spike().as_str() != cfg.spike.to_string()
             || ui.get_retention().as_str() != cfg.retention.to_string()
@@ -1029,11 +1045,21 @@ pub fn run(preview: bool, hidden: bool, screens: bool) -> Result<()> {
         if let Some(tray) = tr {
             let action = tray.action();
             match action {
-                1 | 2 => {
+                1 | 2 | 4 => {
                     platform::show(&ui);
                     visible.0.set(true);
                     if action == 2 {
                         ui.invoke_navigate(4);
+                    } else if action == 4 {
+                        ui.invoke_show_updates();
+                        if matches!(
+                            ui.get_update_info().phase,
+                            crate::UpdatePhase::Idle
+                                | crate::UpdatePhase::Current
+                                | crate::UpdatePhase::Failed
+                        ) {
+                            ui.invoke_update_action(crate::UpdateAction::Check);
+                        }
                     } else {
                         ui.invoke_update();
                     }
@@ -1086,6 +1112,9 @@ pub fn run(preview: bool, hidden: bool, screens: bool) -> Result<()> {
                 chart::render(&ui, state);
             }
         }
+        updater
+            .borrow_mut()
+            .poll(&ui, tr, view.borrow().current.as_deref());
     });
     let _test = if screens { Some(inspect(&ui)?) } else { None };
     slint::run_event_loop_until_quit()?;
@@ -1167,6 +1196,23 @@ fn inspect(ui: &Desktop) -> Result<Timer> {
                     .zip(amounts)
                     .map(|(title, n)| stat(title, n.to_owned(), 0, 0.)),
             ));
+        }
+        // 下载、校验和失败只注入截图的显示状态，演示进程不创建下载任务或安装包。
+        if (85..=88).contains(&step) {
+            let mut info = ui.get_update_info();
+            if step == 85 || step == 86 {
+                info.phase = crate::UpdatePhase::Downloading;
+                info.percent = if step == 85 { 62 } else { 100 };
+            } else if step == 87 {
+                info.phase = crate::UpdatePhase::Ready;
+                info.installable = true;
+            } else {
+                info.phase = crate::UpdatePhase::Failed;
+                info.version = Default::default();
+                info.message = "无法连接 GitHub，请检查网络后重试".into();
+                info.error = true;
+            }
+            ui.set_update_info(info);
         }
         let bitmap = ui.window().take_snapshot().unwrap();
         image::save_buffer(
@@ -1301,6 +1347,33 @@ fn inspect(ui: &Desktop) -> Result<Timer> {
             70 => click(34., 81.),
             71 => click(564., 323.),
             72 => ui.invoke_reset_form(),
+            // 只走示例版数据和真实控件。覆盖更新入口、跳过后手动检查、草稿和双主题。
+            73 => {
+                ui.invoke_navigate(0);
+                ui.invoke_switch_theme(false);
+            }
+            74 => click(825., 26.),
+            75 => click(78., 389.),
+            76 => click(765., 235.),
+            77 => {
+                ui.set_font_px(18);
+                ui.set_night(true);
+            }
+            78 => ui.invoke_update_action(crate::UpdateAction::Skip),
+            79 => ui.invoke_update_action(crate::UpdateAction::Check),
+            80 => ui.invoke_back(),
+            81 => click(458., 319.),
+            82 => {
+                ui.invoke_reset_form();
+                ui.window().set_size(slint::LogicalSize::new(1220., 800.));
+                ui.invoke_show_updates();
+            }
+            83 => ui.invoke_update_action(crate::UpdateAction::Later),
+            84 => {
+                ui.window().set_size(slint::LogicalSize::new(854., 560.));
+                ui.invoke_update_action(crate::UpdateAction::Check);
+            }
+            85..=87 => {}
             _ => {
                 let _ = slint::quit_event_loop();
             }

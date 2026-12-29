@@ -1,4 +1,5 @@
 import { Switch, ScrollView, LineEdit, AboutSlint } from "std-widgets.slint";
+import { Updates, UpdateInfo, UpdateAction } from "updates.slint";
 import { Segments, Act, T, Head, Heading, Muted, Theme, Panel, Rule, VRule, Dot, Glyph, Landscape, PlanInfo } from "widgets.slint";
 
 // 概览和订阅页的进度条均表示估算剩余，保留已用比例和服务商数据。
@@ -158,6 +159,11 @@ export component Settings inherits Rectangle {
     in-out property <bool> auto-launch;
     in-out property <bool> keep-tray;
     in-out property <bool> auto-check;
+    in-out property <bool> check-updates;
+    in property <string> version;
+    in property <bool> preview;
+    in property <UpdateInfo> update-info;
+    callback update-action(UpdateAction);
     in-out property <bool> confirming;
     in-out property <string> budget;
     in-out property <string> spike;
@@ -172,7 +178,7 @@ export component Settings inherits Rectangle {
     private property <bool> small:root.width<960px;
     private property <length> sidebar:root.small ? 150px : 180px;
     private property <length> inset:root.small ? 19px : 26px;
-    private property <[string]> groups:["常规","采集状态","用量提醒","订阅校准","本地记录"];
+    private property <[string]> groups:["常规","采集状态","用量提醒","订阅校准","本地记录","版本更新"];
     Panel {
         HorizontalLayout {
             VerticalLayout {
@@ -181,10 +187,18 @@ export component Settings inherits Rectangle {
                     height:43px;border-radius:9px;
                     background:root.section==i ? Theme.selected : area.has-hover ? Theme.hover : transparent;
                     HorizontalLayout {padding-left:11px;spacing:9px;
-                        Glyph {text:["\u{e713}","\u{e701}","\u{ea8f}","\u{e72c}","\u{eda2}"][i];
+                        Glyph {text:["\u{e713}","\u{e701}","\u{ea8f}","\u{e72c}","\u{eda2}","\u{e895}"][i];
                             color:root.section==i ? Theme.accent : Theme.gray;}
                         T {text:title;font-size:min(Theme.body,16px);font-weight:root.section==i ? 650 : 450;
                             color:root.section==i ? Theme.accent : Theme.ink;}
+                    }
+                    if i==5 && root.update-info.version!="": Dot {x:parent.width - 15px;tone:Theme.accent;}
+                    border-width:section-focus.has-focus ? 1px : 0px;border-color:Theme.accent;
+                    section-focus := FocusScope {
+                        key-pressed(e)=>{
+                            if e.text==Key.Return || e.text==" " {root.section=i;root.confirming=false;return accept;}
+                            return reject;
+                        }
                     }
                     accessible-role:button;accessible-label:title;
                     accessible-action-default=>{root.section=i;root.confirming=false;}
@@ -278,13 +292,18 @@ export component Settings inherits Rectangle {
                                 }
                             }
                         }
+                        if root.section==5: Updates {
+                            version:root.version;info:root.update-info;preview:root.preview;
+                            check-updates<=>root.check-updates;
+                            action(a)=>{root.update-action(a);}
+                        }
                     }
                 }
                 if root.form-notice!="": T {text:root.form-notice;color:Theme.red;min-width:0px;height:30px;}
                 Rule {}
                 HorizontalLayout {
                     height:55px;spacing:10px;
-                    T {text:"关于墨流    0.4.0    ·    MIT    ·    xudaxia666";font-size:Theme.compact;horizontal-stretch:0;}
+                    T {text:"关于墨流    "+root.version+"    ·    MIT    ·    xudaxia666";font-size:Theme.compact;horizontal-stretch:0;}
                     // 署名组件需完整展示版本和官网，在独立弹窗内保留其原生链接。
                     credit := Act {label:"Made with Slint";size:Theme.compact;plain:true;clicked=>{about.show();}}
                     about := PopupWindow {

@@ -4,6 +4,8 @@ import { Choice, Search, Badge, Entry, Inspector, Rank, Stat, PlanInfo, Theme, T
 import { LiveOverview, ConnectionInfo, LiveList } from "live.slint";
 import { Usage, History } from "reports.slint";
 import { PlanCard, Settings } from "preferences.slint";
+import { UpdateInfo, UpdatePhase, UpdateAction } from "updates.slint";
+export { UpdateInfo, UpdatePhase, UpdateAction }
 export { PlotBounds, Badge, Entry, Inspector, Rank, Stat, PlanInfo, Column, SortKey, Period }
 
 // 下钻和设置使用短期返回栈，不将地址、查询词或所选连接另行持久化。
@@ -106,6 +108,11 @@ export component Desktop inherits Window {
     in-out property <string> start-date;
     in-out property <string> end-date;
     in-out property <bool> auto-check;
+    in-out property <bool> check-updates;
+    in property <string> version;
+    in property <UpdateInfo> update-info;
+    callback update-action(UpdateAction);
+    out property <bool> viewing-updates:root.page==5 && root.section==5 && root.pending-page==-1;
     in-out property <bool> keep-tray;
     in-out property <bool> auto-launch;
     in-out property <string> retention;
@@ -179,6 +186,10 @@ export component Desktop inherits Window {
     function preferences(i:int) {
         if root.page!=5 {root.navigate(5);}
         root.section=i;
+    }
+    public function show-updates() {
+        root.preferences(5);
+        root.confirming=false;
     }
     function follow(i:int) {
         root.remember();root.prepare(i);root.update();
@@ -273,8 +284,12 @@ export component Desktop inherits Window {
                     Tooltip {Rectangle {background:Theme.paper;width:176px;height:32px;
                         Muted {horizontal-alignment:center;text:(root.page==5 ? "预览" : "切换到")+(Theme.night ? "晴川 · 亮色" : "夜航 · 暗色");}}}
                 }
-                Nav {width:root.small ? 38px : 83px;symbol:"\u{e713}";title:root.small ? "" : "设置";accessible-label:"设置";
-                    chosen:root.page==5;clicked=>{if root.page==5 {root.back();}else{root.preferences(0);}}}
+                Rectangle {
+                    width:root.small ? 38px : 83px;
+                    Nav {width:parent.width;symbol:"\u{e713}";title:root.small ? "" : "设置";accessible-label:"设置";
+                        chosen:root.page==5;clicked=>{if root.page==5 {root.back();}else{root.preferences(0);}}}
+                    if root.update-info.version!="": Dot {x:parent.width - 10px;y:parent.height/2 - 17px;height:8px;tone:Theme.accent;}
+                }
             }
             Rule {y:parent.height - 1px;}
         }
@@ -498,6 +513,8 @@ export component Desktop inherits Window {
                 system-pending:root.system-pending;system-auto:root.system-auto;system-note:root.system-note;
                 monthly:root.monthly;form-notice:root.form-notice;font-px<=>root.font-px;
                 section<=>root.section;night<=>root.night;
+                version:root.version;preview:root.preview;update-info:root.update-info;check-updates<=>root.check-updates;
+                update-action(a)=>{root.update-action(a);}
                 auto-launch<=>root.auto-launch;keep-tray<=>root.keep-tray;auto-check<=>root.auto-check;
                 budget<=>root.budget;spike<=>root.spike;watch<=>root.watch;retention<=>root.retention;confirming<=>root.confirming;
                 reconnect=>{root.reconnect();} authorize=>{root.authorize();}

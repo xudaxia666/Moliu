@@ -1,10 +1,10 @@
-use crate::{Desktop, etw::wide};
+use crate::{Desktop, UpdatePhase, etw::wide};
 use anyhow::{Result, ensure};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::{ComponentHandle, Image, Rgba8Pixel, SharedPixelBuffer};
 use std::{
     ptr::{null, null_mut},
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 use windows_sys::{
     Win32::{
@@ -23,6 +23,8 @@ const CALLBACK: u32 = WM_APP + 2;
 const RESTORE: u32 = WM_APP + 3;
 static ACTION: AtomicU32 = AtomicU32::new(0);
 static TASKBAR: AtomicU32 = AtomicU32::new(0);
+static UPDATE_NOTICE: AtomicBool = AtomicBool::new(false);
+static UPDATE_MENU: AtomicU32 = AtomicU32::new(0);
 pub struct Lock(HANDLE);
 impl Lock {
     pub fn acquire() -> Result<Option<Self>> {
@@ -97,6 +99,13 @@ fn add(hwnd: HWND) -> bool {
     unsafe { Shell_NotifyIconW(NIM_ADD, &d) != 0 }
 }
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == CALLBACK
+        && lp as u32 == NIN_BALLOONUSERCLICK
+        && UPDATE_NOTICE.swap(false, Ordering::Relaxed)
+    {
+        ACTION.store(4, Ordering::Relaxed);
+        return 0;
+    }
     if msg == RESTORE || (msg == CALLBACK && lp as u32 == WM_LBUTTONUP) {
         ACTION.store(1, Ordering::Relaxed);
         return 0;
@@ -110,6 +119,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let menu = CreatePopupMenu();
             AppendMenuW(menu, MF_STRING, 1, w!("打开墨流"));
             AppendMenuW(menu, MF_STRING, 2, w!("订阅用量"));
+            let update = match UPDATE_MENU.load(Ordering::Relaxed) {
+                1 => w!("发现新版本…"),
+                2 => w!("查看更新进度…"),
+                3 => w!("安装已下载的更新…"),
+                _ => w!("检查更新…"),
+            };
+            AppendMenuW(menu, MF_STRING, 4, update);
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
             AppendMenuW(menu, MF_STRING, 3, w!("退出"));
             let mut point = POINT::default();
@@ -173,6 +189,29 @@ impl Tray {
     pub fn action(&self) -> u32 {
         ACTION.swap(0, Ordering::Relaxed)
     }
+    pub fn update_menu(&self, phase: UpdatePhase) {
+        let item = match phase {
+            UpdatePhase::Available => 1,
+            UpdatePhase::Checking | UpdatePhase::Downloading => 2,
+            UpdatePhase::Ready => 3,
+            _ => 0,
+        };
+        UPDATE_MENU.store(item, Ordering::Relaxed);
+    }
+    pub fn announce_update(&self, version: &str) {
+        if !self.ready {
+            return;
+        }
+        let mut d = data(self.hwnd);
+        d.uFlags = NIF_INFO;
+        d.dwInfoFlags = NIIF_INFO;
+        put(&mut d.szInfoTitle, &format!("墨流 v{version} 可用"));
+        put(&mut d.szInfo, "点击查看更新说明，选择方便的时间安装。");
+        UPDATE_NOTICE.store(true, Ordering::Relaxed);
+        unsafe {
+            Shell_NotifyIconW(NIM_MODIFY, &d);
+        }
+    }
     pub fn update(&self, tip: &str, alert: &str) {
         if !self.ready {
             return;
@@ -181,6 +220,7 @@ impl Tray {
         d.uFlags = NIF_TIP;
         put(&mut d.szTip, tip);
         if !alert.is_empty() {
+            UPDATE_NOTICE.store(false, Ordering::Relaxed);
             d.uFlags |= NIF_INFO;
             d.dwInfoFlags = NIIF_INFO;
             put(&mut d.szInfoTitle, "墨流 · 用量提醒");
@@ -190,6 +230,20 @@ impl Tray {
             Shell_NotifyIconW(NIM_MODIFY, &d);
         }
     }
+}
+pub fn open_release(url: &str) -> Result<()> {
+    let result = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            w!("open"),
+            wide(url).as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    ensure!(result as isize > 32, "无法打开 GitHub 发行说明");
+    Ok(())
 }
 impl Drop for Tray {
     fn drop(&mut self) {

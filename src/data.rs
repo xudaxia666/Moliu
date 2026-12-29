@@ -79,6 +79,7 @@ pub struct Settings {
     pub appearance: Appearance,
     pub font_size: UiFontSize,
     pub auto: bool,
+    pub check_updates: bool,
     pub retention: i32,
     pub tray: bool,
     pub budget: u32,
@@ -91,6 +92,7 @@ impl Default for Settings {
             appearance: Appearance::default(),
             font_size: UiFontSize::default(),
             auto: false,
+            check_updates: true,
             retention: 30,
             tray: true,
             budget: 0,
@@ -418,12 +420,15 @@ mod tests {
         let mut settings = Settings::load(&db).unwrap();
         assert_eq!(settings.font_size, UiFontSize::Standard);
         assert_eq!(settings.appearance, Appearance::Qingchuan);
+        assert!(settings.check_updates);
+        settings.check_updates = false;
         settings.appearance = Appearance::Night;
         for px in [13, 14, 16, 18] {
             settings.font_size = UiFontSize::from(px);
             settings.save(&db).unwrap();
             let saved = Settings::load(&db).unwrap();
             assert_eq!(i32::from(saved.font_size), px);
+            assert!(!saved.check_updates);
             assert_eq!((saved.retention, saved.tray, saved.auto), (90, false, true));
             assert_eq!(
                 (saved.budget, saved.spike, saved.watch.as_str()),

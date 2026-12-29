@@ -9,10 +9,24 @@ mod model;
 mod owners;
 mod platform;
 mod subscription;
+mod update;
 mod view;
 slint::include_modules!();
 fn main() {
     let arg = std::env::args().nth(1).unwrap_or_default();
+    if arg == "--update-info" {
+        println!("{}", update::package_info());
+        return;
+    }
+    if arg == "--after-update" {
+        let Some(pid) = std::env::args().nth(2).and_then(|v| v.parse().ok()) else {
+            std::process::exit(2);
+        };
+        if let Err(e) = update::wait_for_previous(pid) {
+            platform::fatal(&e.to_string());
+            return;
+        }
+    }
     if arg == "--collector-info" {
         match etw_task::package_info() {
             Ok(info) => println!("{info}"),
