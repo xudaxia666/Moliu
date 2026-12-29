@@ -853,6 +853,7 @@ pub fn run(preview: bool, hidden: bool, screens: bool) -> Result<()> {
     let view = Rc::new(RefCell::new(View::default()));
     let updater = Rc::new(RefCell::new(Updater::default()));
     ui.set_version(env!("CARGO_PKG_VERSION").into());
+    ui.set_repository_url(env!("CARGO_PKG_REPOSITORY").into());
     let weak = ui.as_weak();
     let controller = updater.clone();
     let v = view.clone();

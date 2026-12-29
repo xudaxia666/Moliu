@@ -110,6 +110,7 @@ export component Desktop inherits Window {
     in-out property <bool> auto-check;
     in-out property <bool> check-updates;
     in property <string> version;
+    in property <string> repository-url;
     in property <UpdateInfo> update-info;
     callback update-action(UpdateAction);
     out property <bool> viewing-updates:root.page==5 && root.section==5 && root.pending-page==-1;
@@ -513,6 +514,7 @@ export component Desktop inherits Window {
                 system-pending:root.system-pending;system-auto:root.system-auto;system-note:root.system-note;
                 monthly:root.monthly;form-notice:root.form-notice;font-px<=>root.font-px;
                 section<=>root.section;night<=>root.night;
+                repository-url:root.repository-url;
                 version:root.version;preview:root.preview;update-info:root.update-info;check-updates<=>root.check-updates;
                 update-action(a)=>{root.update-action(a);}
                 auto-launch<=>root.auto-launch;keep-tray<=>root.keep-tray;auto-check<=>root.auto-check;

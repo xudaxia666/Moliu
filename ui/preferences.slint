@@ -1,4 +1,4 @@
-import { Switch, ScrollView, LineEdit, AboutSlint } from "std-widgets.slint";
+import { Switch, ScrollView, LineEdit } from "std-widgets.slint";
 import { Updates, UpdateInfo, UpdateAction } from "updates.slint";
 import { Segments, Act, T, Head, Heading, Muted, Theme, Panel, Rule, VRule, Dot, Glyph, Landscape, PlanInfo } from "widgets.slint";
 
@@ -161,6 +161,8 @@ export component Settings inherits Rectangle {
     in-out property <bool> auto-check;
     in-out property <bool> check-updates;
     in property <string> version;
+    in property <string> repository-url;
+    private property <bool> repository-open-failed;
     in property <bool> preview;
     in property <UpdateInfo> update-info;
     callback update-action(UpdateAction);
@@ -300,19 +302,17 @@ export component Settings inherits Rectangle {
                     }
                 }
                 if root.form-notice!="": T {text:root.form-notice;color:Theme.red;min-width:0px;height:30px;}
+                if root.repository-open-failed: T {
+                    text:"无法打开浏览器，请手动访问 " + root.repository-url;
+                    color:Theme.red;min-width:0px;height:30px;
+                }
                 Rule {}
                 HorizontalLayout {
                     height:55px;spacing:10px;
                     T {text:"关于墨流    "+root.version+"    ·    MIT    ·    xudaxia666";font-size:Theme.compact;horizontal-stretch:0;}
-                    // 署名组件需完整展示版本和官网，在独立弹窗内保留其原生链接。
-                    credit := Act {label:"Made with Slint";size:Theme.compact;plain:true;clicked=>{about.show();}}
-                    about := PopupWindow {
-                        x:credit.x;y:-116px;
-                        Rectangle {
-                            background:Theme.paper;border-radius:8px;border-color:Theme.border;border-width:1px;
-                            width:260px;height:114px;
-                            AboutSlint {}
-                        }
+                    Act {
+                        label:"GitHub 仓库";size:Theme.compact;plain:true;
+                        clicked=>{root.repository-open-failed=!Platform.open-url(root.repository-url);}
                     }
                     Rectangle {horizontal-stretch:1;}
                     Act {label:"保存设置";primary:true;clicked=>{root.save();}}

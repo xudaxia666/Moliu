@@ -1,5 +1,7 @@
 # 墨流 · Moliu
 
+<a href="https://slint.dev/"><img src="docs/MadeWithSlint-logo-whitebg.png" alt="Made with Slint" width="144"></a>
+
 墨流是一款用 Rust 和 Slint 编写的 Windows 桌面流量监控工具。它能在同一张表里显示哪些流量走了代理、哪些经过 Clash 直连、哪些未经过 Clash，还可以独立查看订阅余量和到期时间。
 
 ![墨流网络连接 · 晴川亮色，使用演示数据](docs/overview.png)
@@ -129,4 +131,4 @@ cargo test --release --locked update::github::tests::live_github -- --ignored
 
 `Moliu.exe --check-system-auto` 通过正常启动路径检查系统采集，仅输出采集状态和计数，不会弹出授权请求、写入历史或创建任务。
 
-项目源码使用 [MIT 许可证](LICENSE)。图形界面使用 [Slint](https://slint.dev/)，点击「设置」底部的「Made with Slint」可查看署名组件和版本。第三方依赖遵循各自的许可证。
+项目源码使用 [MIT 许可证](LICENSE)。墨流按 [Slint 免版税许可](https://slint.dev/legal/royalty-free/2.0/)在本页顶部展示官方署名徽章。其他第三方依赖遵循各自的许可证。
