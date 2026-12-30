@@ -2444,9 +2444,10 @@ dependencies = [
 
 [[package]]
 name = "moliu"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
+ "bincode",
  "chrono",
  "crc32fast",
  "embed-resource",

@@ -1,9 +1,10 @@
 use super::{Settings, cutoff, initialize, totals};
-use crate::{model::*, subscription::Subscriptions};
+use crate::{
+    model::*,
+    subscription::{Balance, Subscriptions},
+};
 use anyhow::{Context, Result, ensure};
-use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 use rusqlite::{Connection, TransactionBehavior, params};
-use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     fs::{File, OpenOptions},
@@ -13,22 +14,88 @@ use std::{
     time::Instant,
 };
 
-const INTERVAL: usize = 5;
+mod codec;
 
-#[derive(Serialize, Deserialize)]
+/// 仅决定 SQLite 合并时机。每个有变化的采样都要先同步到增量日志。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlushMode {
+    Tray,
+    Live,
+    Report,
+}
+impl FlushMode {
+    fn seconds(self) -> usize {
+        match self {
+            Self::Tray => 30,
+            Self::Live => 15,
+            Self::Report => 5,
+        }
+    }
+}
+const ROW_LIMIT: usize = 8192;
+const MEMORY_LIMIT: usize = 8 * 1024 * 1024;
+
+// 订阅 ID 始终为 64 位十六进制摘要。保留独立的非订阅键，常见小表中与余额共享数据页。
+// 数据库标识及 MOL1 的提交进度仍在 ingest 中，升级不搬迁旧数据，也不以套餐用量推算进度。
+pub(super) const COMMIT_KEY: &str = "@moliu/commit-v2";
+pub fn committed_seq(db: &Connection) -> Result<i64> {
+    let (legacy, saved): (i64, Option<String>) = db.query_row(
+        "SELECT seq,(SELECT state FROM balances WHERE id=?1) FROM ingest WHERE id=1",
+        [COMMIT_KEY],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let seq = saved
+        .map(|v| v.parse::<i64>())
+        .transpose()
+        .context("用量提交记录无效")?
+        .unwrap_or(legacy);
+    ensure!(seq >= 0 && legacy >= 0, "用量事务号无效");
+    Ok(seq.max(legacy))
+}
+fn advance_seq(db: &Connection, expected: i64) -> Result<()> {
+    // 调用者已持有 SQLite 写锁。序号比较、更新与明细/余额写入共享同一事务。
+    ensure!(committed_seq(db)? == expected, "用量数据库已由其他实例更改");
+    let next = expected.checked_add(1).context("用量事务号超出范围")?;
+    let changed = db.execute(
+        "INSERT INTO balances(id,state) VALUES(?1,?2)
+        ON CONFLICT(id) DO UPDATE SET state=excluded.state",
+        params![COMMIT_KEY, next.to_string()],
+    )?;
+    ensure!(changed == 1, "未能保存用量提交记录");
+    Ok(())
+}
+
 struct Frame {
     bucket: i64,
     rows: Vec<Flow>,
-    balances: BTreeMap<String, String>,
+    balances: BTreeMap<String, Balance>,
 }
 
-// MOL1 | 数据库标识 | 目标事务号 | 压缩长度 | 正文 CRC | 头 CRC。
-// 每条帧独立压缩、同步。只有尾部写到一半可忽略，完整帧损坏时保留原件并报错。
+#[derive(Default)]
+struct PendingSize {
+    rows: usize,
+    bytes: usize,
+}
+impl PendingSize {
+    fn add(&mut self, frame: &Frame) {
+        self.rows += frame.rows.len();
+        self.bytes += frame.balances.len() * (size_of::<Balance>() + size_of::<String>() + 64);
+        for row in &frame.rows {
+            self.bytes +=
+                size_of::<Flow>() + codec::fields(row).iter().map(|s| s.len()).sum::<usize>();
+        }
+    }
+}
+
+// MOL1/MOL2 | 数据库标识 | 目标事务号 | 正文长度 | 正文 CRC | 头 CRC。
+// 完整帧损坏时保留原件并报错。只有尾部未写完整的帧可忽略。
 const HEADER: usize = 44;
 struct Journal {
     file: File,
     origin: [u8; 16],
     offset: u64,
+    words: HashMap<String, u32>,
+    legacy: bool,
     #[cfg(test)]
     written: u64,
 }
@@ -48,18 +115,17 @@ impl Journal {
             file,
             origin,
             offset: 0,
+            words: HashMap::new(),
+            legacy: false,
             #[cfg(test)]
             written: 0,
         })
     }
     fn append(&mut self, seq: i64, frame: &Frame) -> Result<()> {
-        let mut encoder = ZlibEncoder::new(vec![0u8; HEADER], Compression::fast());
-        // 一帧交给压缩器一次，避免短连接高峰时每个 JSON 标记都单独进入压缩器。
-        encoder.write_all(&serde_json::to_vec(frame)?)?;
-        let mut data = encoder.finish()?;
+        let (mut data, added) = codec::encode(frame, &self.words, self.offset)?;
         let size = (data.len() - HEADER) as u64;
         let crc = crc32fast::hash(&data[HEADER..]);
-        data[..4].copy_from_slice(b"MOL1");
+        data[..4].copy_from_slice(b"MOL2");
         data[4..20].copy_from_slice(&self.origin);
         data[20..28].copy_from_slice(&seq.to_le_bytes());
         data[28..36].copy_from_slice(&size.to_le_bytes());
@@ -77,26 +143,42 @@ impl Journal {
             self.written += data.len() as u64;
         }
         self.file.sync_data()?;
+        // 只有同步成功才分配可供下一帧引用的编号。半写重试时编号完全相同。
+        for word in added {
+            self.words.insert(word.to_owned(), self.words.len() as u32);
+        }
         self.offset += data.len() as u64;
         Ok(())
     }
-    fn recover(&mut self, seq: i64) -> Result<VecDeque<Frame>> {
+    fn recover(&mut self, seq: i64, legacy_seq: i64) -> Result<VecDeque<Frame>> {
         let mut frames = VecDeque::new();
+        let mut dictionary = Vec::new();
         let len = self.file.metadata()?.len();
         while len - self.offset >= HEADER as u64 {
             let mut h = [0; HEADER];
             self.file.read_exact(&mut h)?;
             ensure!(
-                &h[..4] == b"MOL1" && crc32fast::hash(&h[..40]).to_le_bytes() == h[40..],
+                matches!(&h[..4], b"MOL1" | b"MOL2")
+                    && crc32fast::hash(&h[..40]).to_le_bytes() == h[40..],
                 "用量增量日志头无效"
             );
             ensure!(h[4..20] == self.origin, "用量增量日志与数据库不匹配");
+            let old = &h[..4] == b"MOL1";
+            ensure!(
+                self.offset == 0 || self.legacy == old,
+                "用量增量日志格式不连续"
+            );
+            self.legacy = old;
+            let current = if old { legacy_seq } else { seq };
             let target = i64::from_le_bytes(h[20..28].try_into()?);
             // WAL 已提交、日志尚未截断时退出，整批均已生效。
-            if target <= seq && self.offset == 0 {
+            if target <= current && self.offset == 0 {
                 break;
             }
-            ensure!(target == seq + 1, "用量增量日志事务号不连续");
+            ensure!(
+                current.checked_add(1) == Some(target),
+                "用量增量日志事务号不连续"
+            );
             let size = u64::from_le_bytes(h[28..36].try_into()?);
             if size > len - self.offset - HEADER as u64 {
                 break;
@@ -107,10 +189,11 @@ impl Journal {
                 crc32fast::hash(&payload).to_le_bytes() == h[36..40],
                 "用量增量日志校验失败"
             );
-            let mut raw = Vec::new();
-            ZlibDecoder::new(payload.as_slice()).read_to_end(&mut raw)?;
-            let frame = serde_json::from_slice(&raw)
-                .map_err(|_| anyhow::anyhow!("无法解析用量增量日志"))?;
+            let frame = if self.legacy {
+                codec::legacy(&payload)?
+            } else {
+                codec::decode(&payload, &mut dictionary, self.offset)?
+            };
             frames.push_back(frame);
             self.offset += HEADER as u64 + size;
         }
@@ -118,6 +201,8 @@ impl Journal {
     }
     fn reset(&mut self) -> Result<()> {
         self.offset = 0;
+        self.legacy = false;
+        self.words.clear();
         if self.file.metadata()?.len() != 0 {
             self.file.set_len(0)?;
         }
@@ -157,7 +242,10 @@ pub struct Store {
     frames: VecDeque<Frame>,
     synced: usize,
     attempted: usize,
+    retry: bool,
     ticks: usize,
+    mode: FlushMode,
+    pending: PendingSize,
     started: Instant,
 }
 impl Store {
@@ -181,10 +269,11 @@ impl Store {
     }
     fn connect(db: Connection, path: Option<&Path>) -> Result<Self> {
         initialize(&db)?;
-        let (origin, seq): ([u8; 16], i64) =
+        let (origin, legacy_seq): ([u8; 16], i64) =
             db.query_row("SELECT origin,seq FROM ingest WHERE id=1", [], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })?;
+        let seq = committed_seq(&db)?;
         let mut store = Self {
             db,
             revision: Revision {
@@ -195,11 +284,14 @@ impl Store {
             frames: VecDeque::new(),
             synced: 0,
             attempted: 0,
+            retry: false,
             ticks: 0,
+            mode: FlushMode::Tray,
+            pending: PendingSize::default(),
             started: Instant::now(),
         };
         if let Some(journal) = &mut store.journal {
-            store.frames = journal.recover(seq)?;
+            store.frames = journal.recover(seq, legacy_seq)?;
             store.synced = store.frames.len();
             if store.frames.is_empty() {
                 journal.reset()?;
@@ -209,6 +301,23 @@ impl Store {
         }
         Ok(store)
     }
+    pub fn set_mode(&mut self, mode: FlushMode) -> Result<()> {
+        if self.mode != mode {
+            self.mode = mode;
+            if mode == FlushMode::Report || self.due() {
+                self.flush()?;
+            }
+        }
+        Ok(())
+    }
+    fn due(&self) -> bool {
+        let seconds = self.mode.seconds();
+        self.retry
+            || self.ticks >= seconds
+            || self.started.elapsed().as_secs() >= seconds as u64
+            || self.pending.rows >= ROW_LIMIT
+            || self.pending.bytes >= MEMORY_LIMIT
+    }
     pub fn sample(&mut self, t: i64, rows: &[Flow], plans: &mut Subscriptions) -> Result<()> {
         let frame = Frame {
             bucket: t / 60 * 60,
@@ -217,12 +326,13 @@ impl Store {
                 .filter(|f| f.bytes.total() != 0)
                 .cloned()
                 .collect(),
-            balances: plans.changes()?,
+            balances: plans.changes(),
         };
         if !frame.rows.is_empty() || !frame.balances.is_empty() {
             if self.frames.is_empty() {
                 self.started = Instant::now();
             }
+            self.pending.add(&frame);
             self.frames.push_back(frame);
         }
         if self.frames.is_empty() {
@@ -235,7 +345,7 @@ impl Store {
             // 日志写入受阻时直接走 FULL 事务。两条路径都失败才保留内存队列并告警。
             return self.flush().context("增量日志及数据库均未能保存，正在重试");
         }
-        if self.ticks >= INTERVAL || self.started.elapsed().as_secs() >= INTERVAL as u64 {
+        if self.due() {
             self.flush()?;
         }
         Ok(())
@@ -243,7 +353,12 @@ impl Store {
     fn sync(&mut self) -> Result<()> {
         if let Some(log) = &mut self.journal {
             while self.synced < self.frames.len() {
-                log.append(self.revision.seq + 1, &self.frames[self.synced])?;
+                let next = self
+                    .revision
+                    .seq
+                    .checked_add(1)
+                    .context("用量事务号超出范围")?;
+                log.append(next, &self.frames[self.synced])?;
                 self.synced += 1;
             }
         }
@@ -253,9 +368,7 @@ impl Store {
         if self.attempted == 0 {
             return Ok(());
         }
-        let current: i64 = self
-            .db
-            .query_row("SELECT seq FROM ingest WHERE id=1", [], |r| r.get(0))?;
+        let current = committed_seq(&self.db)?;
         if current == self.revision.seq {
             // 上次事务已回滚，后续帧可以继续同步到同一批日志，不能被反复失败的提交阻塞。
             self.attempted = 0;
@@ -273,17 +386,20 @@ impl Store {
         if self.frames.is_empty() {
             return Ok(());
         }
+        // 提前刷新失败时，即使又隐藏到托盘，也必须从下一次采样就开始重试。
+        self.retry = true;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         write_frames(&tx, &self.frames)?;
-        ensure!(
-            tx.execute(
-                "UPDATE ingest SET seq=seq+1 WHERE id=1 AND seq=?",
-                [self.revision.seq]
-            )? == 1,
-            "用量数据库已由其他实例更改"
-        );
+        advance_seq(&tx, self.revision.seq)?;
+        if self.journal.as_ref().is_some_and(|log| log.legacy) {
+            // 旧版日志合并后若在截断前退出，旧版与新版均能识别它已提交。
+            ensure!(
+                tx.execute("UPDATE ingest SET seq=seq+1 WHERE id=1", [])? == 1,
+                "未能保存旧版用量提交记录"
+            );
+        }
         self.attempted = self.frames.len();
         tx.commit()?;
         self.finish_commit()
@@ -314,9 +430,14 @@ impl Store {
             }
         }
         self.revision.advance(first, last);
+        self.retry = false;
         self.attempted = 0;
         self.synced = 0;
         self.ticks = self.frames.len();
+        self.pending = PendingSize::default();
+        for frame in &self.frames {
+            self.pending.add(frame);
+        }
         if let Some(log) = &mut self.journal {
             log.reset().context("用量已保存，日志清理失败")?;
         }
@@ -340,6 +461,9 @@ impl Store {
             s.save(&tx)?;
         }
         let changed = remove_before(&tx, Some(before))?;
+        if changed {
+            advance_seq(&tx, self.revision.seq)?;
+        }
         tx.commit()?;
         if changed {
             self.revision.advance(i64::MIN, before - 1);
@@ -353,6 +477,7 @@ impl Store {
         }
         let tx = self.db.transaction()?;
         remove_before(&tx, None)?;
+        advance_seq(&tx, self.revision.seq)?;
         tx.commit()?;
         self.revision.advance(i64::MIN, i64::MAX);
         self.db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
@@ -393,9 +518,6 @@ pub(super) fn remove_before(db: &Connection, before: Option<i64>) -> Result<bool
             "DELETE FROM traffic_meta WHERE key NOT IN (SELECT meta FROM traffic_minute)",
             [],
         )?;
-    }
-    if deleted != 0 || before.is_none() {
-        db.execute("UPDATE ingest SET seq=seq+1 WHERE id=1", [])?;
     }
     Ok(deleted != 0)
 }
@@ -495,7 +617,8 @@ fn write_frames<'a>(db: &Connection, frames: impl IntoIterator<Item = &'a Frame>
     if !balances.is_empty() {
         let mut update=db.prepare_cached("INSERT INTO balances VALUES(?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state WHERE state!=excluded.state")?;
         for (id, value) in balances {
-            update.execute([id, value])?;
+            ensure!(id != COMMIT_KEY, "非法订阅标识");
+            update.execute(params![id, serde_json::to_string(value)?])?;
         }
     }
     Ok(())

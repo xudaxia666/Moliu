@@ -78,8 +78,8 @@ fn charged(store: &Store) -> i64 {
     store
         .db
         .query_row(
-            "SELECT coalesce(sum(json_extract(state,'$.metered')),0) FROM balances",
-            [],
+            "SELECT coalesce(sum(json_extract(state,'$.metered')),0) FROM balances WHERE id<>?",
+            [ledger::COMMIT_KEY],
             |r| r.get(0),
         )
         .unwrap()
@@ -115,11 +115,12 @@ fn abrupt_process_exit_preserves_sqlite_wal_and_unmerged_frames() {
         let mut plans = Subscriptions::default();
         scratch.profiles(&mut plans, &store, "a");
         let id = plans.current().unwrap().to_owned();
-        for i in 0..9 {
+        // 第一次 30 帧已经提交，第二次在 29 帧后中断。
+        for i in 0..59 {
             plans.charge(Some(&id), 20);
             store.sample(now(), &[flow(i, now())], &mut plans).unwrap();
         }
-        assert_eq!((amount(&store), charged(&store)), (100, 100));
+        assert_eq!((amount(&store), charged(&store)), (600, 600));
         // 不执行 Rust 析构、正常合并或 SQLite close。
         std::process::exit(42);
     }
@@ -140,7 +141,7 @@ fn abrupt_process_exit_preserves_sqlite_wal_and_unmerged_frames() {
     );
     for _ in 0..2 {
         let store = scratch.open();
-        assert_eq!((amount(&store), charged(&store)), (180, 180));
+        assert_eq!((amount(&store), charged(&store)), (1180, 1180));
     }
 }
 
@@ -231,6 +232,7 @@ fn failed_balance_write_rolls_back_rows_and_retries_without_double_charging() {
     let scratch = Scratch::new();
     let t = now();
     let mut store = scratch.open();
+    store.set_mode(FlushMode::Report).unwrap();
     let mut plans = Subscriptions::default();
     scratch.profiles(&mut plans, &store, "a");
     store.db.execute_batch("CREATE TEMP TRIGGER blocked BEFORE INSERT ON balances BEGIN SELECT RAISE(ABORT,'busy'); END;").unwrap();
@@ -312,6 +314,7 @@ fn subscription_disappears_then_switches_without_losing_in_flight_charge() {
 fn merged_keys_calendar_boundaries_backfill_and_pruning_invalidate_only_changed_data() {
     let scratch = Scratch::new();
     let mut store = scratch.open();
+    store.set_mode(FlushMode::Report).unwrap();
     let mut plans = Subscriptions::default();
     let t = start_today(now()) + 3600;
     let mut cache = ReportCache::default();
@@ -396,6 +399,7 @@ fn hidden_reader_skips_queries_then_resumes_same_page_and_filter() {
         ..Default::default()
     };
     reviews.select(query.clone());
+    store.set_mode(reviews.flush_mode()).unwrap();
     let mut plans = Subscriptions::default();
     for i in 0..20 {
         let rows = (0..25).map(|n| flow(n + i * 25, t)).collect::<Vec<_>>();
@@ -403,9 +407,11 @@ fn hidden_reader_skips_queries_then_resumes_same_page_and_filter() {
         reviews.refresh(&store, t, &mut state, "");
     }
     assert!(rx.try_recv().is_err());
-    assert_eq!(amount(&store), 10_000);
+    assert_eq!(amount(&store), 0);
     for i in 0..2 {
         reviews.visible(true);
+        store.set_mode(reviews.flush_mode()).unwrap();
+        assert_eq!(amount(&store), 10_000 + 20 * i as u64);
         reviews.refresh(&store, t, &mut state, "");
         let Command::ReportReady(reply) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
             panic!()
@@ -415,11 +421,252 @@ fn hidden_reader_skips_queries_then_resumes_same_page_and_filter() {
         assert_eq!(state.report.rows.len(), 25 + i);
         assert_eq!(state.report.matched[2].total(), 2500 + 20 * i as u64);
         reviews.visible(false);
+        store.set_mode(reviews.flush_mode()).unwrap();
         store
             .sample(t, &[flow(502 + i * 4, t)], &mut plans)
             .unwrap();
-        store.flush().unwrap();
         reviews.refresh(&store, t, &mut state, "");
         assert!(rx.try_recv().is_err());
     }
+}
+
+#[test]
+fn commit_cadence_changes_only_the_database_and_catches_up_on_shorter_limits() {
+    let t = start_today(now()) + 3600;
+    let mut plans = Subscriptions::default();
+    let (tx, _) = mpsc::channel();
+    for (visible, page, seconds) in [
+        (false, 2, 30),
+        (true, 0, 15),
+        (true, 4, 15),
+        (true, 5, 15),
+        (true, 1, 5),
+        (true, 2, 5),
+        (true, 3, 5),
+    ] {
+        let mut store = Store::open(true).unwrap();
+        let mut reviews = Reviews::new(&store, tx.clone());
+        reviews.select(Query {
+            page,
+            ..Default::default()
+        });
+        reviews.visible(visible);
+        store.set_mode(reviews.flush_mode()).unwrap();
+        for i in 1..=seconds * 2 {
+            store.sample(t + i, &[flow(0, t + i)], &mut plans).unwrap();
+            assert_eq!(store.live_totals(t).unwrap()[0].total(), 20 * i as u64);
+            assert_eq!(committed_seq(&store.db).unwrap(), i / seconds);
+            assert_eq!(amount(&store), 20 * (i / seconds * seconds) as u64);
+        }
+    }
+    let mut store = Store::open(true).unwrap();
+    for _ in 0..19 {
+        store.sample(t, &[flow(2, t)], &mut plans).unwrap();
+    }
+    assert_eq!(amount(&store), 0);
+    store.set_mode(FlushMode::Live).unwrap();
+    assert_eq!(amount(&store), 380);
+    store.sample(t + 1, &[flow(2, t)], &mut plans).unwrap();
+    store.set_mode(FlushMode::Report).unwrap();
+    assert_eq!(amount(&store), 400);
+    // 仅切换排序或筛选时保持已提交快照，不因连续输入退化成逐帧提交。
+    store.sample(t + 2, &[flow(2, t)], &mut plans).unwrap();
+    store.set_mode(FlushMode::Report).unwrap();
+    assert_eq!(amount(&store), 400);
+    store.shutdown().unwrap();
+    assert_eq!(amount(&store), 420);
+}
+
+#[test]
+fn large_batches_flush_early_without_dropping_rows_or_coalescing_ids() {
+    let t = now();
+    let mut plans = Subscriptions::default();
+    let mut store = Store::open(true).unwrap();
+    let rows = (0..8192).map(|i| flow(i, t)).collect::<Vec<_>>();
+    store.sample(t, &rows[..8191], &mut plans).unwrap();
+    assert_eq!(amount(&store), 0);
+    store.sample(t, &rows[8191..], &mut plans).unwrap();
+    assert_eq!(amount(&store), 8192 * 20);
+    let count = store
+        .db
+        .query_row("SELECT count(*) FROM traffic_minute", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap();
+    assert_eq!(count, 8192);
+    let many = (0..1024)
+        .map(|i| Flow {
+            path: "x".repeat(8192),
+            ..flow(i, t)
+        })
+        .collect::<Vec<_>>();
+    store.sample(t, &many, &mut plans).unwrap();
+    assert_eq!(amount(&store), (8192 + 1024) * 20);
+    assert_eq!(store.revision.seq, 2);
+}
+
+#[test]
+fn failed_marker_rolls_back_and_retries_even_after_a_short_early_flush() {
+    let scratch = Scratch::new();
+    let mut store = scratch.open();
+    let t = now();
+    let mut plans = Subscriptions::default();
+    scratch.profiles(&mut plans, &store, "a");
+    let id = plans.current().unwrap().to_owned();
+    store
+        .db
+        .execute_batch(&format!(
+            "CREATE TEMP TRIGGER fail_seq BEFORE INSERT ON balances WHEN new.id='{}'
+         BEGIN SELECT RAISE(IGNORE); END;",
+            ledger::COMMIT_KEY
+        ))
+        .unwrap();
+    plans.charge(Some(&id), 20);
+    store.sample(t, &[flow(0, t)], &mut plans).unwrap();
+    assert!(store.set_mode(FlushMode::Report).is_err());
+    assert_eq!(
+        (
+            amount(&store),
+            charged(&store),
+            committed_seq(&store.db).unwrap()
+        ),
+        (0, 0, 0)
+    );
+    assert!(store.set_mode(FlushMode::Tray).is_err());
+    store.db.execute_batch("DROP TRIGGER fail_seq").unwrap();
+    store.sample(t + 1, &[], &mut plans).unwrap();
+    assert_eq!(
+        (amount(&store), charged(&store), store.revision.seq),
+        (20, 20, 1)
+    );
+    drop(store);
+    let store = scratch.open();
+    assert_eq!(
+        (amount(&store), charged(&store), store.revision.seq),
+        (20, 20, 1)
+    );
+}
+
+#[test]
+fn full_pending_recovery_reconstructs_distinct_metadata_and_all_routes_across_minutes() {
+    let scratch = Scratch::new();
+    let mut store = scratch.open();
+    let mut plans = Subscriptions::default();
+    let t = start_today(now()) + 3599;
+    let mut expected = Vec::new();
+    for i in 0..29 {
+        let mut f = flow(i, t + i as i64);
+        f.id = format!("os:482:UDP:[2001:db8::1]:{}:203.0.113.9:81", i + 4096);
+        f.path = r"C:\应用\工具 A\player.exe".into();
+        f.ip = "2001:db8::9".into();
+        f.host = "独立地址.example".into();
+        f.chain = "入口\n→ 节点".into();
+        f.start = t - 86400;
+        f.bytes.down = 1_000_000_000 + i as u64;
+        store
+            .sample(f.last, std::slice::from_ref(&f), &mut plans)
+            .unwrap();
+        expected.push(f);
+    }
+    assert_eq!(amount(&store), 0);
+    drop(store);
+    let raw = fs::read(scratch.log()).unwrap();
+    assert_eq!(&raw[..4], b"MOL2");
+    let store = scratch.open();
+    let mut q = Query {
+        page: 2,
+        ..Default::default()
+    };
+    q.sort = SortKey {
+        column: Column::Download,
+        ascending: true,
+    };
+    let r = report(&store.db, &q, t + 30).unwrap();
+    assert_eq!(r.rows, expected);
+    assert_eq!(r.matched, sum(&expected));
+    assert_eq!(r.points[0], sum(&expected[..1]));
+    assert_eq!(r.points[1], sum(&expected[1..]));
+    drop(store);
+    fs::write(scratch.log(), raw).unwrap();
+    let store = scratch.open();
+    assert_eq!(report(&store.db, &q, t + 30).unwrap(), r);
+}
+
+#[test]
+fn intact_frame_from_wrong_position_cannot_rebind_dictionary_entries() {
+    let scratch = Scratch::new();
+    let t = now();
+    let mut store = scratch.open();
+    let mut plans = Subscriptions::default();
+    for i in 0..3 {
+        store.sample(t, &[flow(i, t)], &mut plans).unwrap();
+    }
+    drop(store);
+    let data = fs::read(scratch.log()).unwrap();
+    let next = |at: usize| {
+        at + 44 + u64::from_le_bytes(data[at + 28..at + 36].try_into().unwrap()) as usize
+    };
+    let second = next(0);
+    let third = next(second);
+    let missing = [&data[..second], &data[third..]].concat();
+    fs::write(scratch.log(), &missing).unwrap();
+    assert!(Store::at(&scratch.db()).is_err());
+    assert_eq!(fs::read(scratch.log()).unwrap(), missing);
+    fs::write(scratch.log(), data).unwrap();
+    assert_eq!(amount(&scratch.open()), 60);
+}
+
+#[test]
+fn dictionary_advances_only_on_sync_and_recovers_after_a_failed_retry() {
+    let scratch = Scratch::new();
+    let mut store = scratch.open();
+    let t = start_today(now()) + 3600;
+    let mut plans = Subscriptions::default();
+    scratch.profiles(&mut plans, &store, "a");
+    let id = plans.current().unwrap().to_owned();
+    let first = flow(0, t);
+    let second = Flow {
+        node: "仅在重试帧出现".into(),
+        ..flow(4, t)
+    };
+    let third = Flow {
+        node: second.node.clone(),
+        ..flow(8, t)
+    };
+    plans.charge(Some(&id), 20);
+    store
+        .sample(t, std::slice::from_ref(&first), &mut plans)
+        .unwrap();
+    let blocked = scratch.0.join("read-only");
+    fs::write(&blocked, []).unwrap();
+    let original = store.swap_log_for_test(fs::File::open(&blocked).unwrap());
+    store.db.execute_batch("CREATE TEMP TRIGGER full BEFORE INSERT ON traffic_minute BEGIN SELECT RAISE(ABORT,'full'); END;").unwrap();
+    plans.charge(Some(&id), 20);
+    assert!(
+        store
+            .sample(t + 1, std::slice::from_ref(&second), &mut plans)
+            .is_err()
+    );
+    drop(store.swap_log_for_test(original));
+    plans.charge(Some(&id), 20);
+    assert!(
+        store
+            .sample(t + 2, std::slice::from_ref(&third), &mut plans)
+            .is_err()
+    );
+    assert_eq!(amount(&store), 0);
+    drop(store);
+    let recovered = scratch.open();
+    assert_eq!((amount(&recovered), charged(&recovered)), (60, 60));
+    let q = Query {
+        page: 2,
+        ..Default::default()
+    };
+    assert_eq!(
+        report(&recovered.db, &q, t).unwrap().rows,
+        vec![first, second, third]
+    );
+    let mut loaded = Subscriptions::default();
+    scratch.profiles(&mut loaded, &recovered, "a");
+    assert_eq!(loaded.cards()[0].remains, plans.cards()[0].remains);
 }

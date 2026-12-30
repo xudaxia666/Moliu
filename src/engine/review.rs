@@ -1,5 +1,5 @@
 use super::{Command, State};
-use crate::data::{Query, Report, ReportCache, ReportRequest, Store};
+use crate::data::{FlushMode, Query, Report, ReportCache, ReportRequest, Store, committed_seq};
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{
@@ -32,7 +32,7 @@ pub(crate) struct Reviews {
 
 fn read(db: &Connection, cache: &mut ReportCache, request: &ReportRequest) -> Result<Arc<Report>> {
     let tx = db.unchecked_transaction()?;
-    let seq: i64 = tx.query_row("SELECT seq FROM ingest WHERE id=1", [], |r| r.get(0))?;
+    let seq = committed_seq(&tx)?;
     ensure!(seq == request.revision.seq, "正在刷新报表");
     cache.read(&tx, request)
 }
@@ -105,6 +105,16 @@ impl Reviews {
     }
     pub fn active(&self) -> bool {
         self.visible && (1..=3).contains(&self.query.page)
+    }
+    pub fn flush_mode(&self) -> FlushMode {
+        if !self.visible {
+            FlushMode::Tray
+        } else if self.active() {
+            FlushMode::Report
+        } else {
+            // 实时、订阅和设置均读取采样线程的最新状态。
+            FlushMode::Live
+        }
     }
     pub fn complete(&mut self, state: &mut State, reply: Reply) {
         if self.active() && self.generation.load(Ordering::Relaxed) == reply.generation {

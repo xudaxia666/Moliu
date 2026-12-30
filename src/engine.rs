@@ -269,20 +269,14 @@ fn run(
         match msg {
             Ok(Command::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Ok(Command::Review(q)) => {
-                let entering = !reviews.active();
                 reviews.select(q);
-                if entering
-                    && reviews.active()
-                    && let Err(e) = store.flush()
-                {
+                if let Err(e) = store.set_mode(reviews.flush_mode()) {
                     offline_warning = format!("有采样未能保存 · {e}");
                 }
             }
             Ok(Command::Visible(shown)) => {
                 reviews.visible(shown);
-                if reviews.active()
-                    && let Err(e) = store.flush()
-                {
+                if let Err(e) = store.set_mode(reviews.flush_mode()) {
                     offline_warning = format!("有采样未能保存 · {e}");
                 }
             }

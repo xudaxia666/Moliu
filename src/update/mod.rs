@@ -169,7 +169,7 @@ impl Updater {
             // 与 --screenshots 共用内存样本，不访问 GitHub、不读写实际提醒。
             self.available(
                 Update {
-                    version: "0.6.1".into(),
+                    version: "0.7.1".into(),
                     size: 26_843_545,
                     digest: None,
                     notes: "示例更新 · 优化连接列表的滚动体验，改进流量趋势图在高分屏上的显示。"

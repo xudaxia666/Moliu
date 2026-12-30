@@ -62,7 +62,7 @@ struct Profile {
     updated: Option<i64>,
 }
 #[derive(Default, Serialize, Deserialize, Clone, PartialEq)]
-struct Balance {
+pub(crate) struct Balance {
     quota: Quota,
     at: i64,
     metered: u64,
@@ -248,11 +248,11 @@ impl Subscriptions {
         self.plans = plans;
         Ok(())
     }
-    pub(crate) fn changes(&mut self) -> Result<BTreeMap<String, String>> {
+    pub(crate) fn changes(&mut self) -> BTreeMap<String, Balance> {
         let mut changes = BTreeMap::new();
         for p in &self.plans {
             if self.staged.get(&p.id) != Some(&p.value) {
-                changes.insert(p.id.clone(), serde_json::to_string(&p.value)?);
+                changes.insert(p.id.clone(), p.value.clone());
             }
         }
         for p in &self.plans {
@@ -260,7 +260,7 @@ impl Subscriptions {
                 self.staged.insert(p.id.clone(), p.value.clone());
             }
         }
-        Ok(changes)
+        changes
     }
     #[cfg(test)]
     pub fn store(&self, db: &Connection) -> Result<()> {

@@ -241,7 +241,7 @@ mod measure;
 #[cfg(test)]
 mod regression;
 mod reports;
-pub use ledger::Store;
+pub use ledger::{FlushMode, Store, committed_seq};
 pub use reports::{ReportCache, ReportRequest};
 
 #[cfg(test)]
