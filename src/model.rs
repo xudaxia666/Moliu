@@ -2,7 +2,19 @@ use chrono::{Local, TimeZone};
 use std::ops::{AddAssign, Sub};
 
 /// 编码同时用于本地历史和界面筛选，0 留给“全部”。未知流量不能当作绕行。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 #[repr(i32)]
 pub enum Route {
     Proxy = 1,
@@ -32,7 +44,7 @@ impl Route {
         self as usize - 1
     }
 }
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Bytes {
     pub up: u64,
     pub down: u64,
@@ -63,7 +75,7 @@ impl Sub for Bytes {
         }
     }
 }
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Flow {
     pub id: String,
     pub route: Route,

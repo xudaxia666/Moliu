@@ -1,6 +1,6 @@
 [package]
 name = "moliu"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -16,6 +16,8 @@ path = "src/main.rs"
 moliu-collector = { path = "collector" }
 anyhow = "1"
 chrono = "0.4"
+crc32fast = "1"
+flate2 = "1"
 named_pipe = "0.4"
 ring = "0.17.14"
 rusqlite = { version = "0.38", features = ["bundled"] }

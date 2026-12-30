@@ -133,6 +133,7 @@ fn can_restart(ui: &Desktop, state: Option<&State>) -> Result<()> {
         "请先保存或放弃未提交的设置"
     );
     ensure!(!state.system_pending, "请等待系统采集操作完成");
+    ensure!(!state.storage_error, "请等待流量记录保存成功");
     ensure!(
         !state.plans.iter().any(|plan| plan.busy),
         "请等待订阅校准完成"
@@ -168,7 +169,7 @@ impl Updater {
             // 与 --screenshots 共用内存样本，不访问 GitHub、不读写实际提醒。
             self.available(
                 Update {
-                    version: "0.6.0".into(),
+                    version: "0.6.1".into(),
                     size: 26_843_545,
                     digest: None,
                     notes: "示例更新 · 优化连接列表的滚动体验，改进流量趋势图在高分屏上的显示。"

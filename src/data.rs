@@ -1,7 +1,9 @@
-use crate::{Column, SortKey, model::*, subscription::Subscriptions};
+#[cfg(test)]
+use crate::{Column, subscription::Subscriptions};
+use crate::{SortKey, model::*};
 use anyhow::{Result, anyhow, ensure};
 use chrono::{DateTime, Datelike, Days, Local, NaiveDate, TimeZone};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, time::Duration};
 
@@ -26,7 +28,7 @@ pub struct Scope {
     pub node: String,
     pub id: String,
 }
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Report {
     pub totals: Totals,
     pub matched: Totals,
@@ -108,14 +110,11 @@ pub fn directory() -> Result<PathBuf> {
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
 }
-pub fn open(memory: bool) -> Result<Connection> {
-    let db = if memory {
-        Connection::open_in_memory()?
-    } else {
-        Connection::open(directory()?.join("traffic.sqlite3"))?
-    };
+fn initialize(db: &Connection) -> Result<()> {
     db.busy_timeout(Duration::from_millis(1200))?;
-    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA secure_delete=ON;
+    // 合并提交成功后才能截断已同步的增量日志。WAL 要先完成自身的耐久提交。
+    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;
+    BEGIN IMMEDIATE;
     CREATE TABLE IF NOT EXISTS traffic (
       bucket INTEGER NOT NULL, id TEXT NOT NULL, route INTEGER NOT NULL,
       app TEXT NOT NULL,path TEXT NOT NULL,host TEXT NOT NULL,ip TEXT NOT NULL,
@@ -124,8 +123,21 @@ pub fn open(memory: bool) -> Result<Connection> {
       PRIMARY KEY (bucket,id,route,node)
     ) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS balances(id TEXT PRIMARY KEY,state TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS preferences(id INTEGER PRIMARY KEY,settings TEXT NOT NULL);")?;
-    Ok(db)
+    CREATE TABLE IF NOT EXISTS preferences(id INTEGER PRIMARY KEY,settings TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS traffic_meta(
+      key INTEGER PRIMARY KEY,app TEXT NOT NULL,path TEXT NOT NULL,protocol TEXT NOT NULL,
+      chain TEXT NOT NULL,rule TEXT NOT NULL,UNIQUE(app,path,protocol,chain,rule));
+    CREATE TABLE IF NOT EXISTS traffic_minute(
+      bucket INTEGER NOT NULL,id TEXT NOT NULL,route INTEGER NOT NULL,node TEXT NOT NULL,
+      meta INTEGER NOT NULL,host TEXT NOT NULL,ip TEXT,port TEXT NOT NULL,
+      up INTEGER NOT NULL,down INTEGER NOT NULL,start INTEGER NOT NULL,last INTEGER NOT NULL,
+      PRIMARY KEY(bucket,id,route,node)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS ingest(
+      id INTEGER PRIMARY KEY,origin BLOB NOT NULL,seq INTEGER NOT NULL);
+    INSERT OR IGNORE INTO ingest VALUES(1,randomblob(16),0);
+    COMMIT;")?;
+    Ok(())
 }
 impl Settings {
     pub fn load(db: &Connection) -> Result<Self> {
@@ -148,59 +160,14 @@ impl Settings {
             "请输入单个域名，不要包含协议或路径"
         );
         db.execute(
-            "INSERT OR REPLACE INTO preferences VALUES (1,?1)",
+            "INSERT INTO preferences VALUES (1,?1) ON CONFLICT(id) DO UPDATE SET settings=excluded.settings WHERE settings!=excluded.settings",
             [serde_json::to_string(self)?],
         )?;
         Ok(())
     }
 }
-pub fn record(db: &mut Connection, t: i64, rows: &[Flow], plans: &Subscriptions) -> Result<()> {
-    // 明细和余量一起提交。分桶累加的是新增字节，不是反复写入连接的累计值。
-    let tx = db.transaction()?;
-    {
-        let mut stmt = tx.prepare_cached(
-            "INSERT INTO traffic VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-          ON CONFLICT(bucket,id,route,node) DO UPDATE SET up=up+excluded.up,down=down+excluded.down,
-          start=min(start,excluded.start),last=excluded.last",
-        )?;
-        for f in rows.iter().filter(|f| f.bytes.total() > 0) {
-            stmt.execute(params![
-                t / 60 * 60,
-                f.id,
-                f.route as i32,
-                f.app,
-                f.path,
-                f.host,
-                f.ip,
-                f.port,
-                f.protocol,
-                f.node,
-                f.chain,
-                f.rule,
-                i64::try_from(f.bytes.up)?,
-                i64::try_from(f.bytes.down)?,
-                f.start,
-                f.last
-            ])?;
-        }
-    }
-    plans.store(&tx)?;
-    tx.commit()?;
-    Ok(())
-}
-pub fn prune(db: &Connection, days: i32) -> Result<()> {
-    db.execute(
-        "DELETE FROM traffic WHERE bucket<?",
-        [midnight(
-            Local::now().date_naive() - Days::new(days.max(1) as u64 - 1),
-        )?],
-    )?;
-    Ok(())
-}
-pub fn clear(db: &Connection) -> Result<()> {
-    db.execute("DELETE FROM traffic", [])?;
-    db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
-    Ok(())
+fn cutoff(days: i32) -> Result<i64> {
+    midnight(Local::now().date_naive() - Days::new(days.max(1) as u64 - 1))
 }
 fn midnight(date: NaiveDate) -> Result<i64> {
     let dt = date
@@ -253,163 +220,50 @@ fn range(q: &Query, t: i64) -> Result<(i64, i64, usize)> {
 }
 pub fn totals(db: &Connection, start: i64, end: i64) -> Result<Totals> {
     let mut stats = Totals::default();
-    let mut s = db.prepare_cached(
-        "SELECT route,SUM(up),SUM(down) FROM traffic WHERE bucket>=? AND bucket<? GROUP BY route",
-    )?;
-    let mut r = s.query([start, end])?;
-    while let Some(row) = r.next()? {
-        stats[Route::from_code(row.get(0)?).index()] = Bytes {
-            up: row.get::<_, i64>(1)? as u64,
-            down: row.get::<_, i64>(2)? as u64,
-        };
+    for table in ["traffic", "traffic_minute"] {
+        let mut stmt = db.prepare_cached(&format!(
+            "SELECT route, up, down FROM {table} WHERE bucket>=? AND bucket<?"
+        ))?;
+        let mut cursor = stmt.query([start, end])?;
+        while let Some(row) = cursor.next()? {
+            stats[Route::from_code(row.get(0)?).index()] += Bytes {
+                up: row.get::<_, i64>(1)? as u64,
+                down: row.get::<_, i64>(2)? as u64,
+            };
+        }
     }
     Ok(stats)
 }
-pub fn report(db: &Connection, q: &Query, t: i64) -> Result<Report> {
-    let (first, end, days) = range(q, t)?;
-    let mut result = Report {
-        totals: totals(db, first, end)?,
-        range_label: format!(
-            "{} 至 {}",
-            datetime(first, "%Y-%m-%d"),
-            datetime(end - 1, "%Y-%m-%d")
-        ),
-        ..Default::default()
-    };
-    let step = if days > 1 { 86400 } else { 3600 };
-    let count = if days > 1 {
-        days
-    } else {
-        ((end - first) / 3600) as usize
-    };
-    let mut points = vec![Totals::default(); count];
-    // 趋势和分页列表复用同一组查询条件。全时段 totals 仍供既有统计使用。
-    let detail = q.page == 2;
-    let term = q.term.trim().to_lowercase();
-    let second = q.list_term.trim().to_lowercase();
-    let mut predicate = String::from("bucket>=?1 AND bucket<?2");
-    let mut args: Vec<&dyn rusqlite::ToSql> = vec![&first, &end];
-    if q.filter != 0 {
-        predicate.push_str(" AND route=?");
-        args.push(&q.filter);
-    }
-    if detail {
-        for (column, value) in [
-            ("app", &q.scope.app),
-            ("host", &q.scope.host),
-            ("node", &q.scope.node),
-            ("id", &q.scope.id),
-        ] {
-            if !value.is_empty() {
-                predicate.push_str(&format!(" AND {column}=?"));
-                args.push(value);
-            }
-        }
-        // 搜索词按字面匹配，两个条件取交集。只在有搜索时拼接字段，避免全量查询额外开销。
-        let fields = "lower(app || char(10) || host || char(10) || node || char(10) || ip || char(10) || rule || char(10) || chain || char(10) || protocol || char(10) || path || char(10) || port)";
-        for value in [&term, &second] {
-            if !value.is_empty() {
-                predicate.push_str(&format!(" AND instr({fields},?)>0"));
-                args.push(value);
-            }
-        }
-    }
-    if q.page == 3 || detail {
-        // step 只取本函数内固定的分桶秒数。分组在分页之前完成，翻页不会改变筛选合计。
-        let mut s = db.prepare_cached(&format!(
-            "SELECT (bucket-?1)/{step},route,sum(up),sum(down) FROM traffic WHERE {predicate} GROUP BY 1,2"
-        ))?;
-        let mut cursor = s.query(args.as_slice())?;
-        while let Some(row) = cursor.next()? {
-            let i = row.get::<_, i64>(0)? as usize;
-            let idx = Route::from_code(row.get(1)?).index();
-            let amount = Bytes {
-                up: row.get::<_, i64>(2)? as u64,
-                down: row.get::<_, i64>(3)? as u64,
-            };
-            result.matched[idx] += amount;
-            if let Some(pt) = points.get_mut(i) {
-                pt[idx] = amount;
-            }
-        }
-        result.labels = (0..count)
-            .map(|i| {
-                datetime(
-                    first + step * i as i64,
-                    if days > 1 { "%m-%d" } else { "%H:%M" },
-                )
-            })
-            .collect();
-        result.points = points;
-        if days > 1 {
-            result.days = (0..count)
-                .map(|i| datetime(first + step * i as i64, "%Y-%m-%d"))
-                .collect();
-        }
-    }
-    if q.page == 1 || detail {
-        let grouping = if detail {
-            "id,route,node"
-        } else {
-            "app,host,node,route"
-        };
-        let sort = match q.sort.column {
-            Column::Download => "sum(down)",
-            Column::Upload => "sum(up)",
-            Column::Last => "max(last)",
-            Column::Name => "app COLLATE NOCASE",
-            Column::Address => "host COLLATE NOCASE",
-            Column::Route => "route",
-            Column::Node => "node COLLATE NOCASE",
-            _ => "sum(down)+sum(up)",
-        };
-        let direction = if q.sort.ascending { "ASC" } else { "DESC" };
-        // 排序和分组只来自内部固定枚举，记录量相等时保持稳定的分页次序。
-        let sql = format!("SELECT id,route,app,path,host,ip,port,protocol,node,chain,rule,sum(up),sum(down),min(start),max(last)
-          FROM traffic WHERE {predicate}
-          GROUP BY {grouping} ORDER BY {sort} {direction},id,route,node LIMIT ? OFFSET ?");
-        let mut stmt = db.prepare_cached(&sql)?;
-        let limit = if detail { 101 } else { -1 };
-        let offset = if detail {
-            i64::from(q.offset.max(0)) * 100
-        } else {
-            0
-        };
-        args.push(&limit);
-        args.push(&offset);
-        let cursor = stmt.query_map(args.as_slice(), |r| {
-            Ok(Flow {
-                id: r.get(0)?,
-                route: Route::from_code(r.get(1)?),
-                app: r.get(2)?,
-                path: r.get(3)?,
-                host: r.get(4)?,
-                ip: r.get(5)?,
-                port: r.get(6)?,
-                protocol: r.get(7)?,
-                node: r.get(8)?,
-                chain: r.get(9)?,
-                rule: r.get(10)?,
-                bytes: Bytes {
-                    up: r.get::<_, i64>(11)? as u64,
-                    down: r.get::<_, i64>(12)? as u64,
-                },
-                start: r.get(13)?,
-                last: r.get(14)?,
-            })
-        })?;
-        result.rows = cursor.collect::<rusqlite::Result<Vec<_>>>()?;
-        if !detail {
-            result.matched = sum(&result.rows);
-        }
-        if detail && result.rows.len() > 100 {
-            result.rows.pop();
-            result.next = true;
-        }
-    }
-    Ok(result)
-}
 
+mod ledger;
+#[cfg(all(test, moliu_measure))]
+mod measure;
+#[cfg(test)]
+mod regression;
+mod reports;
+pub use ledger::Store;
+pub use reports::{ReportCache, ReportRequest};
+
+#[cfg(test)]
+fn open(memory: bool) -> Result<Connection> {
+    assert!(memory);
+    let db = Connection::open_in_memory()?;
+    initialize(&db)?;
+    Ok(db)
+}
+#[cfg(test)]
+fn record(db: &mut Connection, t: i64, rows: &[Flow], plans: &Subscriptions) -> Result<()> {
+    let tx = db.transaction()?;
+    ledger::insert_sample(&tx, t, rows)?;
+    plans.store(&tx)?;
+    tx.commit()?;
+    Ok(())
+}
+#[cfg(test)]
+fn report(db: &Connection, q: &Query, t: i64) -> Result<Report> {
+    let mut cache = reports::ReportCache::default();
+    Ok((*cache.read(db, &ReportRequest::new(q.clone(), t, Default::default()))?).clone())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -630,7 +484,7 @@ mod tests {
         .unwrap();
         assert_eq!(week.points.len(), 7);
         assert_eq!(week.totals[0].total(), 303);
-        clear(&db).unwrap();
+        ledger::remove_before(&db, None).unwrap();
         assert!(report(&db, &q, t).unwrap().rows.is_empty());
     }
 }

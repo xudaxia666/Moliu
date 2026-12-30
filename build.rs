@@ -42,6 +42,7 @@ fn build_collector() {
 }
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(moliu_measure)");
     build_collector();
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     // 应用窗口与托盘共用同一份源图，构建期生成不同 DPI 的资源。

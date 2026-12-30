@@ -358,6 +358,7 @@ struct View {
     icons: HashMap<String, Option<Image>>,
     current: Option<Arc<State>>,
     requested: Query,
+    waiting_for_report: bool,
     version: u64,
     startup: bool,
     restore_scroll: Option<(f32, f32)>,
@@ -688,6 +689,7 @@ impl View {
             return;
         }
         if state.q != query(ui) {
+            self.waiting_for_report = true;
             // 即使新查询失败，也不能把旧数据当成当前条件的命中结果。
             ui.set_entries(Default::default());
             ui.set_matched_total("—".into());
@@ -707,8 +709,11 @@ impl View {
             return;
         }
         if !force
+            && !self.waiting_for_report
+            && !(page == 2 && !state.q.scope.id.is_empty() && state.report.rows.is_empty())
             && self.current.as_ref().is_some_and(|old| {
                 old.settings.appearance == state.settings.appearance
+                    && old.system == state.system
                     && Arc::ptr_eq(&old.report, &state.report)
             })
         {
@@ -721,6 +726,7 @@ impl View {
             }
             return;
         }
+        self.waiting_for_report = false;
         ui.set_dates(state.report.range_label.clone().into());
         let matched = if page == 2 || state.q.filter != 0 {
             state.report.matched
@@ -846,7 +852,7 @@ pub fn run(preview: bool, hidden: bool, screens: bool) -> Result<()> {
     ))));
     ui.set_start_date(datetime(now() - 86400 * 6, "%Y-%m-%d").into());
     ui.set_end_date(datetime(now(), "%Y-%m-%d").into());
-    let worker = Worker::spawn(preview);
+    let mut worker = Worker::spawn(preview);
     let tx = worker.send.clone();
     let tray = Rc::new((!preview).then(platform::Tray::new));
     let visible = Rc::new(ViewVisible::default());
@@ -1011,6 +1017,7 @@ pub fn run(preview: bool, hidden: bool, screens: bool) -> Result<()> {
     let can_hide = tray.as_ref().as_ref().is_some_and(|t| t.ready);
     let weak = ui.as_weak();
     let seen = visible.clone();
+    let visibility = worker.send.clone();
     let v = view.clone();
     ui.window().on_close_requested(move || {
         if can_hide
@@ -1019,9 +1026,10 @@ pub fn run(preview: bool, hidden: bool, screens: bool) -> Result<()> {
                 .as_ref()
                 .is_none_or(|state| state.settings.tray)
         {
-            seen.0.set(false);
-            if let Some(ui) = weak.upgrade() {
-                let _ = ui.hide();
+            if let Some(ui) = weak.upgrade()
+                && ui.hide().is_ok()
+            {
+                seen.set(false, &visibility);
             }
             CloseRequestResponse::KeepWindowShown
         } else {
@@ -1031,12 +1039,13 @@ pub fn run(preview: bool, hidden: bool, screens: bool) -> Result<()> {
     });
     if !hidden || !can_hide {
         ui.show()?;
-        visible.0.set(true);
+        visible.set(true, &worker.send);
     }
     let rendered = Cell::new(0);
     sync_brand(&ui, &rendered);
     let weak = ui.as_weak();
     let updates = worker.updates.clone();
+    let visibility = worker.send.clone();
     let refresh = Timer::default();
     refresh.start(TimerMode::Repeated, Duration::from_millis(145), move || {
         let Some(ui) = weak.upgrade() else {
@@ -1048,7 +1057,6 @@ pub fn run(preview: bool, hidden: bool, screens: bool) -> Result<()> {
             match action {
                 1 | 2 | 4 => {
                     platform::show(&ui);
-                    visible.0.set(true);
                     if action == 2 {
                         ui.invoke_navigate(4);
                     } else if action == 4 {
@@ -1064,6 +1072,8 @@ pub fn run(preview: bool, hidden: bool, screens: bool) -> Result<()> {
                     } else {
                         ui.invoke_update();
                     }
+                    // 原导航、筛选和设置草稿全部留在窗口中。即使查询没变也要通知后台恢复。
+                    visible.set(true, &visibility);
                 }
                 3 => {
                     let _ = slint::quit_event_loop();
@@ -1120,11 +1130,20 @@ pub fn run(preview: bool, hidden: bool, screens: bool) -> Result<()> {
     let _test = if screens { Some(inspect(&ui)?) } else { None };
     slint::run_event_loop_until_quit()?;
     refresh.stop();
-    drop(worker);
+    if let Err(e) = worker.shutdown() {
+        platform::fatal(&format!("墨流采集或保存异常 · {e}"));
+    }
     Ok(())
 }
 #[derive(Default)]
 struct ViewVisible(Cell<bool>);
+impl ViewVisible {
+    fn set(&self, shown: bool, tx: &mpsc::Sender<Command>) {
+        if self.0.replace(shown) != shown {
+            let _ = tx.send(Command::Visible(shown));
+        }
+    }
+}
 
 /// 仅限 --screenshots 的独立进程。全程使用内存样本，不读取真实用户记录或触发 UAC。
 fn inspect(ui: &Desktop) -> Result<Timer> {
@@ -1387,6 +1406,82 @@ fn inspect(ui: &Desktop) -> Result<Timer> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reopening_keeps_query_and_unsaved_form_at_both_scales() {
+        use slint::platform::{
+            Platform, PlatformError, WindowAdapter, WindowEvent,
+            software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
+        };
+        struct TestPlatform;
+        impl Platform for TestPlatform {
+            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+                Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+            }
+        }
+        slint::platform::set_platform(Box::new(TestPlatform)).unwrap();
+        let ui = Desktop::new().unwrap();
+        ui.set_preview(true);
+        let mut view = View::default();
+        let (tx, rx) = mpsc::channel();
+        let visible = ViewVisible::default();
+        for (version, night, scale) in [(1, false, 1.0), (2, true, 1.5)] {
+            ui.window().dispatch_event(WindowEvent::ScaleFactorChanged {
+                scale_factor: scale,
+            });
+            ui.show().unwrap();
+            visible.set(true, &tx);
+            assert!(matches!(rx.recv().unwrap(), Command::Visible(true)));
+            ui.set_page(2);
+            ui.set_route(2);
+            ui.set_term("Player".into());
+            ui.set_list_term("UDP".into());
+            ui.set_page_num(3);
+            ui.set_scope_node("DIRECT".into());
+            let mut state = State {
+                preview: true,
+                settings_version: version,
+                q: query(&ui),
+                ..Default::default()
+            };
+            state.settings.appearance = if night {
+                Appearance::Night
+            } else {
+                Appearance::Qingchuan
+            };
+            view.show(&ui, &state, true);
+            ui.hide().unwrap();
+            visible.set(false, &tx);
+            assert!(matches!(rx.recv().unwrap(), Command::Visible(false)));
+            ui.show().unwrap();
+            visible.set(true, &tx);
+            visible.set(true, &tx);
+            assert!(matches!(rx.recv().unwrap(), Command::Visible(true)));
+            assert!(rx.try_recv().is_err());
+            view.show(&ui, &state, true);
+            assert_eq!(query(&ui), state.q);
+            assert_eq!(ui.get_visible_night(), night);
+            assert_eq!(ui.window().scale_factor(), scale);
+            ui.set_page(5);
+            ui.set_retention("17".into());
+            ui.set_night(!night);
+            ui.set_font_px(18);
+            ui.hide().unwrap();
+            visible.set(false, &tx);
+            ui.show().unwrap();
+            visible.set(true, &tx);
+            view.show(&ui, &state, false);
+            assert_eq!(ui.get_page(), 5);
+            assert_eq!(ui.get_retention(), "17");
+            assert_eq!(ui.get_night(), !night);
+            assert_eq!(ui.get_font_px(), 18);
+            ui.hide().unwrap();
+            visible.set(false, &tx);
+            for expected in [false, true, false] {
+                assert!(matches!(rx.recv().unwrap(),Command::Visible(shown) if shown==expected));
+            }
+        }
+    }
 
     #[test]
     fn live_grouping_uses_all_matching_connections_and_excludes_residual_count() {

@@ -1,9 +1,17 @@
 use crate::model::{bytes, datetime, now};
 use anyhow::{Result, anyhow, ensure};
-use rusqlite::{Connection, OptionalExtension, params};
+#[cfg(test)]
+use rusqlite::params;
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{fs, path::Path, sync::mpsc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs,
+    path::Path,
+    sync::mpsc,
+    time::Duration,
+};
 use url::Url;
 
 #[derive(Deserialize, Serialize, Default, Clone, Debug, PartialEq)]
@@ -53,7 +61,7 @@ struct Profile {
     extra: Option<Quota>,
     updated: Option<i64>,
 }
-#[derive(Default, Serialize, Deserialize, Clone)]
+#[derive(Default, Serialize, Deserialize, Clone, PartialEq)]
 struct Balance {
     quota: Quota,
     at: i64,
@@ -95,6 +103,8 @@ struct Reply {
 }
 pub struct Subscriptions {
     plans: Vec<Plan>,
+    // 交给写入队列的最后快照也可能还在增量日志中。配置短暂消失再恢复时不能读回旧余量。
+    staged: HashMap<String, Balance>,
     pending: Option<String>,
     tx: mpsc::Sender<Reply>,
     rx: mpsc::Receiver<Reply>,
@@ -106,6 +116,7 @@ impl Default for Subscriptions {
         let (tx, rx) = mpsc::channel();
         Self {
             plans: vec![],
+            staged: HashMap::new(),
             pending: None,
             tx,
             rx,
@@ -183,14 +194,18 @@ impl Subscriptions {
             let previous = self.plans.iter().find(|p| p.id == id);
             let mut v = if let Some(old) = previous {
                 old.value.clone()
+            } else if let Some(value) = self.staged.get(&id) {
+                value.clone()
             } else {
                 let saved: Option<String> = db
                     .query_row("select state from balances where id=?", [&id], |r| r.get(0))
                     .optional()?;
-                saved
-                    .map(|json| serde_json::from_str(&json))
-                    .transpose()?
-                    .unwrap_or_default()
+                let loaded: Option<Balance> =
+                    saved.map(|json| serde_json::from_str(&json)).transpose()?;
+                if let Some(value) = &loaded {
+                    self.staged.insert(id.clone(), value.clone());
+                }
+                loaded.unwrap_or_default()
             };
             let updated = p.updated.unwrap_or_default();
             if let Some(q) = p.extra {
@@ -233,6 +248,21 @@ impl Subscriptions {
         self.plans = plans;
         Ok(())
     }
+    pub(crate) fn changes(&mut self) -> Result<BTreeMap<String, String>> {
+        let mut changes = BTreeMap::new();
+        for p in &self.plans {
+            if self.staged.get(&p.id) != Some(&p.value) {
+                changes.insert(p.id.clone(), serde_json::to_string(&p.value)?);
+            }
+        }
+        for p in &self.plans {
+            if changes.contains_key(&p.id) {
+                self.staged.insert(p.id.clone(), p.value.clone());
+            }
+        }
+        Ok(changes)
+    }
+    #[cfg(test)]
     pub fn store(&self, db: &Connection) -> Result<()> {
         for p in &self.plans {
             db.execute("insert into balances(id,state) values(?,?) on conflict(id) do update set state=excluded.state where state!=excluded.state",params![&p.id,serde_json::to_string(&p.value)?])?;
@@ -408,6 +438,46 @@ mod tests {
         t.charge(Some(&id), 30);
         assert_eq!(t.cards()[1].remains, "90 B");
         assert_eq!(t.plans[0].value.metered, 0);
+    }
+    #[test]
+    fn calibration_replaces_only_its_baseline_inside_an_uncommitted_batch() {
+        let mut store = crate::data::Store::open(true).unwrap();
+        let mut s = Subscriptions::default();
+        s.read(SAMPLE, &store.db).unwrap();
+        let id = s.current().unwrap().to_owned();
+        let row = crate::model::Flow {
+            id: "synthetic".into(),
+            route: crate::model::Route::Proxy,
+            bytes: crate::model::Bytes { up: 5, down: 5 },
+            ..Default::default()
+        };
+        let t = now();
+        for i in 0..2 {
+            s.charge(Some(&id), 10);
+            store
+                .sample(t + i, std::slice::from_ref(&row), &mut s)
+                .unwrap();
+        }
+        // 首帧后发出请求，第二帧后收到响应。校准只覆盖请求发出前的 10 字节。
+        s.tx.send(Reply {
+            id: id.clone(),
+            started: t,
+            metered: 10,
+            data: Ok(Quota::parse("upload=15;download=25;total=200;").unwrap()),
+        })
+        .unwrap();
+        s.poll(false);
+        store.sample(t + 2, &[], &mut s).unwrap();
+        s.charge(Some(&id), 10);
+        store.sample(t + 3, &[row], &mut s).unwrap();
+        store.shutdown().unwrap();
+        let mut restored = Subscriptions::default();
+        restored.read(SAMPLE, &store.db).unwrap();
+        assert_eq!(restored.cards()[0].remains, "140 B");
+        assert_eq!(
+            crate::data::totals(&store.db, 0, i64::MAX).unwrap()[0].total(),
+            30
+        );
     }
     #[test]
     fn header_and_stale_replies() {

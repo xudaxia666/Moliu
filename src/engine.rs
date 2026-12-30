@@ -6,7 +6,8 @@ use crate::{
     subscription::{Card, Subscriptions},
 };
 use anyhow::Result;
-use chrono::{Datelike, Local};
+use chrono::{Datelike, Local, TimeZone};
+pub(crate) mod review;
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex, mpsc},
@@ -32,6 +33,7 @@ pub struct State {
     pub plans: Vec<Card>,
     pub plan_error: String,
     pub error: String,
+    pub storage_error: bool,
     pub q: Query,
     pub report: Arc<Report>,
     pub message: String,
@@ -43,6 +45,8 @@ pub struct State {
 }
 pub enum Command {
     Review(Query),
+    Visible(bool),
+    ReportReady(review::Reply),
     Save(Settings),
     Appearance(data::Appearance),
     Calibrate(String),
@@ -56,25 +60,34 @@ pub enum Command {
 pub struct Worker {
     pub send: mpsc::Sender<Command>,
     pub updates: Arc<Mutex<Option<Arc<State>>>>,
-    thread: Option<thread::JoinHandle<()>>,
+    thread: Option<thread::JoinHandle<Result<()>>>,
 }
 impl Worker {
     pub fn spawn(preview: bool) -> Self {
         let (tx, rx) = mpsc::channel();
-        let updates = Arc::new(Mutex::new(None));
+        let updates = Arc::new(Mutex::new(None::<Arc<State>>));
         let sink = updates.clone();
+        let replies = tx.clone();
         let handle = thread::spawn(move || {
-            let publish = |s: State| {
+            let publish = |mut s: State| {
                 if let Ok(mut o) = sink.lock() {
+                    // 异步报表紧跟采样到达时，不能覆盖尚未送到托盘的告警。
+                    if s.alert.is_empty()
+                        && let Some(previous) = o.as_ref()
+                    {
+                        s.alert = previous.alert.clone();
+                    }
                     *o = Some(Arc::new(s));
                 }
             };
-            if let Err(e) = run(preview, rx, &publish) {
+            let result = run(preview, rx, replies, &publish);
+            if let Err(e) = &result {
                 publish(State {
                     error: format!("采集停止 · {e}"),
                     ..Default::default()
                 });
             }
+            result
         });
         Self {
             send: tx,
@@ -82,16 +95,20 @@ impl Worker {
             thread: Some(handle),
         }
     }
+    pub fn shutdown(&mut self) -> Result<()> {
+        if let Some(t) = self.thread.take() {
+            let _ = self.send.send(Command::Stop);
+            return t.join().map_err(|_| anyhow::anyhow!("采集线程异常退出"))?;
+        }
+        Ok(())
+    }
 }
 impl Drop for Worker {
     fn drop(&mut self) {
-        let _ = self.send.send(Command::Stop);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        let _ = self.shutdown();
     }
 }
-fn seed(db: &mut rusqlite::Connection, plans: &Subscriptions) -> Result<Vec<Flow>> {
+fn seed(store: &mut data::Store) -> Result<Vec<Flow>> {
     let t = now();
     let examples = [
         (
@@ -176,23 +193,43 @@ fn seed(db: &mut rusqlite::Connection, plans: &Subscriptions) -> Result<Vec<Flow
                 row.start = first + hour * 3600;
                 row.last = row.last.max(row.start).min(row.start + 3599);
             }
-            data::record(db, first + hour * 3600, &part, plans)?;
+            store.seed(first + hour * 3600, &part)?;
         }
     }
     Ok(rows)
 }
-fn run(preview: bool, rx: mpsc::Receiver<Command>, publish: &dyn Fn(State)) -> Result<()> {
-    let mut db = data::open(preview)?;
-    let mut settings = Settings::load(&db)?;
+fn reset_totals(store: &mut data::Store, state: &mut State, t: i64) -> Result<()> {
+    let day = data::start_today(t);
+    let month = Local
+        .timestamp_opt(t, 0)
+        .single()
+        .and_then(|dt| dt.date_naive().with_day(1))
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .and_then(|dt| dt.and_local_timezone(Local).earliest())
+        .map_or(day, |dt| dt.timestamp());
+    let today = store.live_totals(day)?;
+    let monthly = if month == day {
+        today[0]
+    } else {
+        store.live_totals(month)?[0]
+    };
+    state.today = today;
+    state.monthly = monthly.total();
+    Ok(())
+}
+fn run(
+    preview: bool,
+    rx: mpsc::Receiver<Command>,
+    replies: mpsc::Sender<Command>,
+    publish: &dyn Fn(State),
+) -> Result<()> {
+    let mut store = data::Store::open(preview)?;
+    let mut settings = Settings::load(&store.db)?;
     let mut plans = Subscriptions::default();
     let dir = clash::verge_dir();
     let mut monitor = Monitor::default();
     let mut capture = (!preview).then(Capture::start);
-    let sample = if preview {
-        seed(&mut db, &plans)?
-    } else {
-        vec![]
-    };
+    let sample = if preview { seed(&mut store)? } else { vec![] };
     let mut state = State {
         settings: settings.clone(),
         settings_version: 1,
@@ -203,13 +240,13 @@ fn run(preview: bool, rx: mpsc::Receiver<Command>, publish: &dyn Fn(State)) -> R
     let mut from = String::new();
     let mut since = Instant::now();
     let mut next = Instant::now();
-    let mut last_report = 0;
+    let mut reviews = review::Reviews::new(&store, replies);
     let mut msg_until = 0;
     let mut alerted = 0;
     let mut last_watch = None;
     let mut warned_budget = false;
     let mut offline_warning = String::new();
-    let mut request = Query::default();
+    let mut maintenance_warning = String::new();
     let mut conf_version = None;
     if preview {
         let t = now();
@@ -232,9 +269,24 @@ fn run(preview: bool, rx: mpsc::Receiver<Command>, publish: &dyn Fn(State)) -> R
         match msg {
             Ok(Command::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Ok(Command::Review(q)) => {
-                request = q;
-                last_report = 0;
+                let entering = !reviews.active();
+                reviews.select(q);
+                if entering
+                    && reviews.active()
+                    && let Err(e) = store.flush()
+                {
+                    offline_warning = format!("有采样未能保存 · {e}");
+                }
             }
+            Ok(Command::Visible(shown)) => {
+                reviews.visible(shown);
+                if reviews.active()
+                    && let Err(e) = store.flush()
+                {
+                    offline_warning = format!("有采样未能保存 · {e}");
+                }
+            }
+            Ok(Command::ReportReady(reply)) => reviews.complete(&mut state, reply),
             Ok(cmd) => {
                 let handled = (|| -> Result<&str> {
                     match cmd {
@@ -242,7 +294,7 @@ fn run(preview: bool, rx: mpsc::Receiver<Command>, publish: &dyn Fn(State)) -> R
                             // 快捷切换仅保存主题，不提交设置页的草稿，也不触发清理或修改启动项。
                             let mut updated = settings.clone();
                             updated.appearance = appearance;
-                            updated.save(&db)?;
+                            updated.save(&store.db)?;
                             settings = updated;
                             state.settings = settings.clone();
                             state.settings_version += 1;
@@ -250,8 +302,11 @@ fn run(preview: bool, rx: mpsc::Receiver<Command>, publish: &dyn Fn(State)) -> R
                             Ok("")
                         }
                         Command::Save(new) => {
-                            new.save(&db)?;
-                            data::prune(&db, new.retention)?;
+                            store.prune(new.retention, Some(&new))?;
+                            reviews.invalidate();
+                            if let Err(e) = reset_totals(&mut store, &mut state, t) {
+                                maintenance_warning = format!("未能刷新用量 · {e}");
+                            }
                             if !settings.auto && new.auto {
                                 plans.next_auto = t;
                             }
@@ -293,12 +348,14 @@ fn run(preview: bool, rx: mpsc::Receiver<Command>, publish: &dyn Fn(State)) -> R
                             Ok("已重新读取本机配置")
                         }
                         Command::Clear => {
-                            data::clear(&db)?;
+                            reviews.invalidate();
+                            store.clear()?;
+                            state.report = Default::default();
                             state.points.clear();
                             state.live.clear();
                             state.today = Totals::default();
                             state.monthly = 0;
-                            last_report = 0;
+                            offline_warning.clear();
                             monitor.reset();
                             Ok("已清除连接与用量历史，保留套餐余量")
                         }
@@ -316,30 +373,27 @@ fn run(preview: bool, rx: mpsc::Receiver<Command>, publish: &dyn Fn(State)) -> R
             next = since + Duration::from_secs(1);
             state.t = t;
             let d = data::start_today(t);
-            if d != day {
-                data::prune(&db, settings.retention)?;
-                day = d;
-                state.today = data::totals(&db, d, i64::MAX)?;
-                let first = Local::now()
-                    .date_naive()
-                    .with_day(1)
-                    .unwrap()
-                    .and_hms_opt(0, 0, 0)
-                    .unwrap()
-                    .and_local_timezone(Local)
-                    .earliest()
-                    .map(|d| d.timestamp())
-                    .unwrap_or(d);
-                state.monthly = data::totals(&db, first, i64::MAX)?[0].total();
-                last_report = 0;
-                warned_budget = false;
+            if d != day || !maintenance_warning.is_empty() {
+                if d != day {
+                    reviews.invalidate();
+                    day = d;
+                    state.today = Totals::default();
+                    state.monthly = 0;
+                    warned_budget = false;
+                }
+                let pruned = store.prune(settings.retention, None);
+                let refreshed = reset_totals(&mut store, &mut state, t);
+                maintenance_warning = match pruned.and(refreshed) {
+                    Ok(()) => String::new(),
+                    Err(e) => format!("未能刷新历史 · {e}"),
+                };
             }
             if let Some(cap) = capture.as_mut() {
                 let modified = std::fs::metadata(dir.join("profiles.yaml"))
                     .and_then(|m| m.modified())
                     .ok();
                 if modified != conf_version || conf_version.is_none() || !plans.error.is_empty() {
-                    plans.reload(&dir, &db);
+                    plans.reload(&dir, &store.db);
                     conf_version = modified;
                 }
                 plans.poll(settings.auto);
@@ -371,16 +425,15 @@ fn run(preview: bool, rx: mpsc::Receiver<Command>, publish: &dyn Fn(State)) -> R
                     plans.charge(Some(&from), total[0].total());
                 }
                 from = plans.current().unwrap_or_default().into();
-                // 数据库失败显式反馈，避免将未落盘数值当作可追溯历史。
-                match data::record(&mut db, t, &rows, &plans) {
-                    Ok(()) => {
-                        for (stat, n) in state.today.iter_mut().zip(total) {
-                            *stat += n;
-                        }
-                        state.monthly = state.monthly.saturating_add(total[0].total());
-                    }
-                    Err(e) => offline_warning = format!("有采样未能保存 · {e}"),
+                // 每帧只计一次，落库重试不重放实时计数。历史读取仅使用已提交的快照。
+                offline_warning = match store.sample(t, &rows, &mut plans) {
+                    Ok(()) => String::new(),
+                    Err(e) => format!("有采样未能保存，正在重试 · {e}"),
+                };
+                for (stat, n) in state.today.iter_mut().zip(total) {
+                    *stat += n;
                 }
+                state.monthly = state.monthly.saturating_add(total[0].total());
                 let per_second = total.map(|n| n.rate(elapsed));
                 state.points.push_back(per_second);
                 if settings.budget > 0
@@ -470,26 +523,17 @@ fn run(preview: bool, rx: mpsc::Receiver<Command>, publish: &dyn Fn(State)) -> R
                 state.points.pop_front();
             }
         }
-        if request.page > 0 && request.page <= 3 && (last_report == 0 || t - last_report >= 3) {
-            match data::report(&db, &request, t) {
-                Ok(report) => {
-                    state.report = Arc::new(report);
-                    state.q = request.clone();
-                    state.error = offline_warning.clone();
-                }
-                Err(e) => {
-                    state.error = e.to_string();
-                }
-            }
-            last_report = t;
-        } else if request.page == 0 || request.page > 3 {
-            state.error = offline_warning.clone();
-            state.q = request.clone();
-            state.report = Default::default();
-        }
+        let warning = if !offline_warning.is_empty() {
+            &offline_warning
+        } else {
+            &maintenance_warning
+        };
+        state.storage_error = !warning.is_empty();
+        reviews.refresh(&store, t, &mut state, warning);
         publish(state.clone());
     }
-    Ok(())
+    drop(reviews);
+    store.shutdown()
 }
 fn demo_rate(i: i64) -> f64 {
     let s = i as f64;
@@ -510,4 +554,35 @@ fn top_proxy_app(rows: &[Flow]) -> Option<&str> {
         .into_iter()
         .max_by_key(|(_, n)| *n)
         .map(|(name, _)| name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn live_budget_crosses_midnight_and_month_without_recounting_on_flush() {
+        let mut store = data::Store::open(true).unwrap();
+        let mut state = State::default();
+        let mut plans = Subscriptions::default();
+        let t = Local
+            .with_ymd_and_hms(2026, 2, 1, 0, 0, 0)
+            .unwrap()
+            .timestamp();
+        for (i, ts) in [t - 1, t, t + 86400].into_iter().enumerate() {
+            let flow = Flow {
+                id: "one".into(),
+                route: Route::Proxy,
+                bytes: Bytes { up: 10, down: 5 },
+                ..Default::default()
+            };
+            store.sample(ts, &[flow], &mut plans).unwrap();
+            reset_totals(&mut store, &mut state, ts).unwrap();
+            assert_eq!(state.today[0].total(), 15);
+            assert_eq!(state.monthly, [15, 15, 30][i]);
+        }
+        store.flush().unwrap();
+        reset_totals(&mut store, &mut state, t + 86400).unwrap();
+        assert_eq!(state.today[0].total(), 15);
+        assert_eq!(state.monthly, 30);
+    }
 }

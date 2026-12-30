@@ -2444,11 +2444,13 @@ dependencies = [
 
 [[package]]
 name = "moliu"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "crc32fast",
  "embed-resource",
+ "flate2",
  "image",
  "moliu-collector",
  "named_pipe",
